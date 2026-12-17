@@ -1,0 +1,28 @@
+# Compiled files
+*.class
+out/
+target/
+build/
+
+# Runtime data
+storage/
+downloads/
+
+# Learning experiments
+experiment/
+
+# IDE configuration
+.vscode/
+.idea/
+*.iml
+
+# Temporary files
+*.tmp
+*.log
+
+# Environment variables
+.env
+
+# OS files
+.DS_Store
+Thumbs.db
