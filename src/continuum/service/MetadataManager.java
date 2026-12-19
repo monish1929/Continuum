@@ -1,6 +1,9 @@
 package continuum.service;
 
 import continuum.model.FileMetaData;
+import continuum.model.ChunkMetadata;
+import continuum.model.FileManifest;
+
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -25,61 +28,93 @@ public class MetadataManager {
         Files.createDirectories(metadataRoot);
     }
 
-    // Save metadata using atomic move
-    public void saveMetadata(FileMetaData metadata)
+    public String getMetadataVersion(String fileId)
             throws IOException {
+
+        Properties props = readProperties(fileId);
+
+        return props.getProperty("version", "1");
+    }
+
+    // Convert FileMetaData into Properties
+    private Properties toProperties(FileMetaData metadata) {
 
         Properties props = new Properties();
 
         props.setProperty(
-            "fileId", metadata.getFileId()
-        );
+                "fileId", metadata.getFileId());
 
         props.setProperty(
-            "fileName", metadata.getFileName()
-        );
+                "fileName", metadata.getFileName());
 
         props.setProperty(
-            "fileSize", String.valueOf(metadata.getFileSize())
-        );
+                "fileSize", String.valueOf(metadata.getFileSize()));
 
         props.setProperty(
-            "chunkSize", String.valueOf(metadata.getChunkSize())
-        );
+                "chunkSize", String.valueOf(metadata.getChunkSize()));
 
         props.setProperty(
-            "totalChunks", String.valueOf(metadata.getTotalChunks())
-        );
+                "totalChunks", String.valueOf(metadata.getTotalChunks()));
 
         props.setProperty(
-            "fileHash", metadata.getFileHash()
-        );
+                "fileHash", metadata.getFileHash());
 
         props.setProperty(
-            "uploadedAt", metadata.getUploadedAt().toString()
-        );
+                "uploadedAt", metadata.getUploadedAt().toString());
+
+        return props;
+    }
+
+    private Properties readProperties(String fileId)
+            throws IOException {
 
         Path path = metadataRoot.resolve(
-            metadata.getFileId() + ".properties"
-        );
+                fileId + ".properties");
+
+        Properties props = new Properties();
+
+        try (InputStream fis = Files.newInputStream(path)) {
+            props.load(fis);
+        }
+
+        return props;
+    }
+
+    private FileMetaData fromProperties(Properties props) {
+
+        return new FileMetaData(
+                props.getProperty("fileId"),
+                props.getProperty("fileName"),
+                Long.parseLong(props.getProperty("fileSize")),
+                Integer.parseInt(props.getProperty("chunkSize")),
+                Integer.parseInt(props.getProperty("totalChunks")),
+                props.getProperty("fileHash"),
+                Instant.parse(props.getProperty("uploadedAt")));
+    }
+
+    // Write properties to disk using atomic move
+    private void writeProperties(
+            String fileId,
+            Properties props) throws IOException {
+
+        Path path = metadataRoot.resolve(
+                fileId + ".properties");
 
         Path temporary = Files.createTempFile(
-            metadataRoot, "metadata-", ".tmp"
-        );
+                metadataRoot, "metadata-", ".tmp");
 
         try {
 
-            try (OutputStream fos =
-                    Files.newOutputStream(temporary)) {
+            try (OutputStream fos = Files.newOutputStream(temporary)) {
 
                 props.store(fos, "Continuum File Metadata");
             }
 
             Files.move(
-                temporary,
-                path,
-                StandardCopyOption.ATOMIC_MOVE
-            );
+                    temporary,
+                    path,
+                    StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING);
 
         } finally {
 
@@ -87,33 +122,53 @@ public class MetadataManager {
         }
     }
 
-    // Load metadata
+    // V1: Save file metadata
+    public void saveMetadata(FileMetaData metadata)
+            throws IOException {
+
+        Properties props = toProperties(metadata);
+
+        writeProperties(metadata.getFileId(), props);
+    }
+
+    // V2: Save file metadata and individual chunk metadata
+    public void saveManifest(FileManifest manifest)
+            throws IOException {
+
+        FileMetaData metadata = manifest.getFileMetadata();
+
+        Properties props = toProperties(metadata);
+
+        props.setProperty("version", "2");
+
+        for (ChunkMetadata chunk : manifest.getChunks()) {
+
+            int index = chunk.getChunkIndex();
+
+            String prefix = "chunk." + index + ".";
+
+            props.setProperty(
+                    prefix + "size",
+                    String.valueOf(chunk.getChunkSize()));
+
+            props.setProperty(
+                    prefix + "hash",
+                    chunk.getChunkHash());
+        }
+
+        writeProperties(metadata.getFileId(), props);
+    }
+
+    // Load file metadata
     public FileMetaData loadMetadata(String fileId)
             throws IOException {
 
-        Path path = metadataRoot.resolve(
-            fileId + ".properties"
-        );
+        Properties props = readProperties(fileId);
 
-        Properties props = new Properties();
-
-        try (InputStream fis = Files.newInputStream(path)) {
-
-            props.load(fis);
-        }
-
-        return new FileMetaData(
-            props.getProperty("fileId"),
-            props.getProperty("fileName"),
-            Long.parseLong(props.getProperty("fileSize")),
-            Integer.parseInt(props.getProperty("chunkSize")),
-            Integer.parseInt(props.getProperty("totalChunks")),
-            props.getProperty("fileHash"),
-            Instant.parse(props.getProperty("uploadedAt"))
-        );
+        return fromProperties(props);
     }
 
-    // List all stored metadata
+    // List all stored file metadata
     public List<FileMetaData> listMetadata()
             throws IOException {
 
@@ -122,18 +177,17 @@ public class MetadataManager {
         try (Stream<Path> files = Files.list(metadataRoot)) {
 
             List<Path> paths = files
-                .filter(Files::isRegularFile)
-                .filter(path -> path.toString()
-                    .endsWith(".properties"))
-                .toList();
+                    .filter(Files::isRegularFile)
+                    .filter(path -> path.toString()
+                            .endsWith(".properties"))
+                    .toList();
 
             for (Path path : paths) {
 
                 String name = path.getFileName().toString();
 
                 String fileId = name.substring(
-                    0, name.length() - ".properties".length()
-                );
+                        0, name.length() - ".properties".length());
 
                 result.add(loadMetadata(fileId));
             }
@@ -142,14 +196,47 @@ public class MetadataManager {
         return result;
     }
 
-    // Delete metadata
+    // Delete file metadata
     public boolean deleteMetadata(String fileId)
             throws IOException {
 
         Path path = metadataRoot.resolve(
-            fileId + ".properties"
-        );
+                fileId + ".properties");
 
         return Files.deleteIfExists(path);
+    }
+
+    public FileManifest loadManifest(String fileId)
+            throws IOException {
+
+        Properties props = readProperties(fileId);
+
+        String version = props.getProperty("version", "1");
+
+        if (!version.equals("2")) {
+            throw new IOException(
+                    "Unsupported manifest version: " + version);
+        }
+
+        FileMetaData metadata = fromProperties(props);
+
+        List<ChunkMetadata> chunks = new ArrayList<>();
+
+        for (int i = 0; i < metadata.getTotalChunks(); i++) {
+
+            String prefix = "chunk." + i + ".";
+
+            int size = Integer.parseInt(
+                    props.getProperty(prefix + "size"));
+
+            String hash = props.getProperty(prefix + "hash");
+
+            ChunkMetadata chunk = new ChunkMetadata(
+                    i, size, hash);
+
+            chunks.add(chunk);
+        }
+
+        return new FileManifest(metadata, chunks);
     }
 }
