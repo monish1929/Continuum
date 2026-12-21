@@ -1,36 +1,18 @@
-# Compiled files
-*.class
+# Build output
 out/
 target/
-build/
+*.class
+
+# IDE
+.idea/
+*.iml
+.vscode/
 
 # Runtime data
 storage/
+nodes/
 downloads/
-
-# Learning experiments
-experiment/
-
-# IDE configuration
-.vscode/
-.idea/
-*.iml
-
-# Temporary files
-*.tmp
-*.log
-
-# Environment variables
-.env
-
-# OS files
-.DS_Store
-Thumbs.db
-/benchmark.bin
-out/
-storage/
-downloads/
-experiment/
-.vscode/
-*.class
 *.bin
+
+# Environment secrets
+.env

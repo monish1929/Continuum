@@ -1,109 +1,55 @@
-# Continuum
-# Continuum
+## Version 3.0.0 — Distributed Storage Engine
 
-**Policy-Driven Personal Storage and Self-Healing Recovery System**
+### Implemented Features
 
-Continuum is a storage system designed to evolve into a distributed, fault-tolerant platform that allows users to store, protect and recover their data across multiple devices.
+- Distributed storage node abstraction
+- Thread-safe node registry
+- Round Robin chunk allocation
+- Distributed file upload and reconstruction
+- Node-aware file manifests
+- HTTP-based storage communication
+- Spring Boot storage node REST APIs
+- Parallel distributed integrity verification
+- Periodic node health monitoring
+- Health-aware storage allocation
+- Docker containerization
+- Persistent storage volumes
+- Docker Compose cluster orchestration
 
-## Current Version — V1.0.0
+### Storage Node Endpoints
 
-Local Storage Engine
+| Method | Endpoint | Purpose |
+|--------|----------|---------|
+| GET | /health | Node health |
+| PUT | /chunks/{fileId}/{index} | Store chunk |
+| GET | /chunks/{fileId}/{index} | Retrieve chunk |
+| HEAD | /chunks/{fileId}/{index} | Chunk information |
+| DELETE | /chunks/{fileId}/{index} | Delete chunk |
 
-V1 establishes the foundational storage architecture using pure Java without external dependencies.
+### Start the Distributed Cluster
 
-## Implemented Features
+Build the executable JAR using Maven.
 
-- File upload using fixed-size chunking
-- File reconstruction and download
-- UUID-based file identification
-- SHA-256 integrity verification
-- Persistent file metadata
-- File listing and deletion
-- Temporary-file-based verified downloads
-- Atomic metadata publishing on supported filesystems
-- Best-effort failed upload rollback
-- File ID validation
-- Interactive command-line interface
+    mvn clean package
 
-## Technology Stack
+Build the Docker image.
 
-- Java 21
-- Java NIO
-- Java I/O Streams
-- Java Security API
-- Java Properties
-- Local filesystem
+    docker build -t continuum-node:3.0.0 .
 
-## Architecture
+Start the cluster.
 
-```text
-Command Line Interface
-          |
-     StorageEngine
-          |
-  +-------+--------+
-  |       |        |
-Chunk   Metadata  Hash
-Manager Manager   Utils
-  |       |
-Local Filesystem
-```
+    docker compose up -d
 
-## Getting Started
+### Storage Nodes
 
-### Prerequisites
+- Node 1: localhost:8081
+- Node 2: localhost:8082
+- Node 3: localhost:8083
 
-- JDK 21 or compatible newer version
-- Git
+### Current Limitations
 
-### Compile
-
-```bash
-javac -d out -sourcepath src src/continuum/Main.java
-```
-
-### Run
-
-```bash
-java -cp out continuum.Main
-```
-
-## Available Operations
-
-1. Upload file
-2. Download file
-3. List stored files
-4. Delete file
-5. Verify file integrity
-6. Exit
-
-## Storage Design
-
-Files are divided into 4 MiB chunks. Each uploaded file receives a unique UUID, and its metadata is persisted in a separate properties file.
-
-SHA-256 hashes are used to detect changes to reconstructed file contents.
-
-## Development Roadmap
-
-| Version | Milestone |
-|---|---|
-| V1 | Local storage engine |
-| V2 | Fragment-based storage |
-| V3 | Distributed storage nodes |
-| V4 | Encryption, replication and erasure coding |
-| V5 | Self-healing and automatic recovery |
-| V6 | Adaptive protection policies and failure simulation |
-| V7 | Full-stack application, monitoring and deployment |
-
-## Current Limitations
-
-- Single-machine storage
-- No automatic recovery or redundancy
-- No encryption
-- No concurrent operation guarantees
-- No transactional deletion or crash recovery
-- Additional edge-case and performance testing required
-
-## Project Status
-
-V1 core functionality implemented and manually tested. Further development is in progress.
+- No replication or erasure coding yet.
+- No automatic repair of permanently lost chunks.
+- Health checks cannot guarantee future node availability.
+- All nodes are simulated on a single physical machine.
+- Authentication and encryption are not yet implemented.

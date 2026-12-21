@@ -1,0 +1,37 @@
+package continuum.node;
+
+import java.io.IOException;
+import java.io.InputStream;
+
+public interface StorageNode {
+
+    String getNodeId();
+
+    void storeChunk(
+            String fileId,
+            int chunkIndex,
+            byte[] data,
+            int length
+    ) throws IOException;
+
+    InputStream openChunk(
+            String fileId,
+            int chunkIndex
+    ) throws IOException;
+
+    long getChunkSize(
+            String fileId,
+            int chunkIndex
+    ) throws IOException;
+
+    boolean chunkExists(
+            String fileId,
+            int chunkIndex
+    ) throws IOException;
+
+    void deleteChunk(
+            String fileId,
+            int chunkIndex
+    ) throws IOException;
+    boolean isReachable() throws IOException;
+}

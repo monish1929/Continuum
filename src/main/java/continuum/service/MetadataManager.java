@@ -130,34 +130,70 @@ public class MetadataManager {
 
         writeProperties(metadata.getFileId(), props);
     }
+    // V2: Save local file manifest
+public void saveManifest(FileManifest manifest)
+        throws IOException {
 
+    saveManifest(manifest, "2");
+}
+
+// V3: Save distributed file manifest
+public void saveDistributedManifest(FileManifest manifest)
+        throws IOException {
+
+    saveManifest(manifest, "3");
+}
     // V2: Save file metadata and individual chunk metadata
-    public void saveManifest(FileManifest manifest)
-            throws IOException {
+    private void saveManifest(
+        FileManifest manifest,
+        String version
+) throws IOException {
 
-        FileMetaData metadata = manifest.getFileMetadata();
+    FileMetaData metadata = manifest.getFileMetadata();
 
-        Properties props = toProperties(metadata);
+    Properties props = toProperties(metadata);
 
-        props.setProperty("version", "2");
+    props.setProperty("version", version);
 
-        for (ChunkMetadata chunk : manifest.getChunks()) {
+    for (ChunkMetadata chunk : manifest.getChunks()) {
 
-            int index = chunk.getChunkIndex();
+        int index = chunk.getChunkIndex();
 
-            String prefix = "chunk." + index + ".";
+        String prefix = "chunk." + index + ".";
+
+        props.setProperty(
+                prefix + "size",
+                String.valueOf(chunk.getChunkSize())
+        );
+
+        props.setProperty(
+                prefix + "hash",
+                chunk.getChunkHash()
+        );
+
+        if (version.equals("3")) {
+
+            if (ChunkMetadata.LEGACY_NODE_ID.equals(chunk.getNodeId())) {
+                throw new IOException(
+                    "Distributed chunk requires a storage node"
+                );
+            }
 
             props.setProperty(
-                    prefix + "size",
-                    String.valueOf(chunk.getChunkSize()));
+                    prefix + "nodeId",
+                    chunk.getNodeId()
+            );
 
-            props.setProperty(
-                    prefix + "hash",
-                    chunk.getChunkHash());
+        } else if (!ChunkMetadata.LEGACY_NODE_ID.equals(chunk.getNodeId())) {
+
+            throw new IOException(
+                "Cannot save distributed chunk as V2 metadata"
+            );
         }
-
-        writeProperties(metadata.getFileId(), props);
     }
+
+    writeProperties(metadata.getFileId(), props);
+}
 
     // Load file metadata
     public FileMetaData loadMetadata(String fileId)
@@ -207,36 +243,58 @@ public class MetadataManager {
     }
 
     public FileManifest loadManifest(String fileId)
-            throws IOException {
+        throws IOException {
 
-        Properties props = readProperties(fileId);
+    Properties props = readProperties(fileId);
 
-        String version = props.getProperty("version", "1");
+    String version = props.getProperty("version", "1");
 
-        if (!version.equals("2")) {
-            throw new IOException(
-                    "Unsupported manifest version: " + version);
-        }
+    if (!version.equals("2") && !version.equals("3")) {
 
-        FileMetaData metadata = fromProperties(props);
-
-        List<ChunkMetadata> chunks = new ArrayList<>();
-
-        for (int i = 0; i < metadata.getTotalChunks(); i++) {
-
-            String prefix = "chunk." + i + ".";
-
-            int size = Integer.parseInt(
-                    props.getProperty(prefix + "size"));
-
-            String hash = props.getProperty(prefix + "hash");
-
-            ChunkMetadata chunk = new ChunkMetadata(
-                    i, size, hash);
-
-            chunks.add(chunk);
-        }
-
-        return new FileManifest(metadata, chunks);
+        throw new IOException(
+                "Unsupported manifest version: " + version
+        );
     }
+
+    FileMetaData metadata = fromProperties(props);
+
+    List<ChunkMetadata> chunks = new ArrayList<>();
+
+    for (int i = 0; i < metadata.getTotalChunks(); i++) {
+
+        String prefix = "chunk." + i + ".";
+
+        int size = Integer.parseInt(
+                props.getProperty(prefix + "size")
+        );
+
+        String hash = props.getProperty(prefix + "hash");
+
+        String nodeId = ChunkMetadata.LEGACY_NODE_ID;
+
+        if (version.equals("3")) {
+
+            nodeId = props.getProperty(prefix + "nodeId");
+
+            if (nodeId == null || nodeId.isBlank() ||
+                    nodeId.equals(ChunkMetadata.LEGACY_NODE_ID)) {
+
+                throw new IOException(
+                        "Invalid node ID for chunk " + i
+                );
+            }
+        }
+
+        ChunkMetadata chunk = new ChunkMetadata(
+                i,
+                size,
+                hash,
+                nodeId
+        );
+
+        chunks.add(chunk);
+    }
+
+    return new FileManifest(metadata, chunks);
+}
 }
