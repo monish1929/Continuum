@@ -3,7 +3,7 @@ package continuum.service;
 import continuum.model.FileMetaData;
 import continuum.model.ChunkMetadata;
 import continuum.model.FileManifest;
-
+import continuum.model.StripeMetadata;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -26,6 +26,12 @@ public class MetadataManager {
         this.metadataRoot = metadataRoot;
 
         Files.createDirectories(metadataRoot);
+    }
+
+    public void saveEncryptedManifest(FileManifest manifest)
+            throws IOException {
+
+        saveManifest(manifest, "4");
     }
 
     public String getMetadataVersion(String fileId)
@@ -130,70 +136,106 @@ public class MetadataManager {
 
         writeProperties(metadata.getFileId(), props);
     }
+
     // V2: Save local file manifest
-public void saveManifest(FileManifest manifest)
-        throws IOException {
+    public void saveManifest(FileManifest manifest)
+            throws IOException {
 
-    saveManifest(manifest, "2");
-}
-
-// V3: Save distributed file manifest
-public void saveDistributedManifest(FileManifest manifest)
-        throws IOException {
-
-    saveManifest(manifest, "3");
-}
-    // V2: Save file metadata and individual chunk metadata
-    private void saveManifest(
-        FileManifest manifest,
-        String version
-) throws IOException {
-
-    FileMetaData metadata = manifest.getFileMetadata();
-
-    Properties props = toProperties(metadata);
-
-    props.setProperty("version", version);
-
-    for (ChunkMetadata chunk : manifest.getChunks()) {
-
-        int index = chunk.getChunkIndex();
-
-        String prefix = "chunk." + index + ".";
-
-        props.setProperty(
-                prefix + "size",
-                String.valueOf(chunk.getChunkSize())
-        );
-
-        props.setProperty(
-                prefix + "hash",
-                chunk.getChunkHash()
-        );
-
-        if (version.equals("3")) {
-
-            if (ChunkMetadata.LEGACY_NODE_ID.equals(chunk.getNodeId())) {
-                throw new IOException(
-                    "Distributed chunk requires a storage node"
-                );
-            }
-
-            props.setProperty(
-                    prefix + "nodeId",
-                    chunk.getNodeId()
-            );
-
-        } else if (!ChunkMetadata.LEGACY_NODE_ID.equals(chunk.getNodeId())) {
-
-            throw new IOException(
-                "Cannot save distributed chunk as V2 metadata"
-            );
-        }
+        saveManifest(manifest, "2");
     }
 
-    writeProperties(metadata.getFileId(), props);
-}
+    // V3: Save distributed file manifest
+    public void saveDistributedManifest(FileManifest manifest)
+            throws IOException {
+
+        saveManifest(manifest, "3");
+    }
+
+    // V2: Save file metadata and individual chunk metadata
+    private void saveManifest(
+            FileManifest manifest,
+            String version
+    ) throws IOException {
+
+        FileMetaData metadata = manifest.getFileMetadata();
+
+        Properties props = toProperties(metadata);
+
+        props.setProperty("version", version);
+
+        if (version.equals("4")) {
+
+            props.setProperty("encryption", "AES-256-GCM");
+        }
+
+        for (ChunkMetadata chunk : manifest.getChunks()) {
+
+            int index = chunk.getChunkIndex();
+
+            String prefix = "chunk." + index + ".";
+
+            // Save chunk size
+            props.setProperty(
+                    prefix + "size",
+                    String.valueOf(chunk.getChunkSize())
+            );
+
+            // Save chunk hash
+            props.setProperty(
+                    prefix + "hash",
+                    chunk.getChunkHash()
+            );
+
+            // Save primary node
+            if (version.equals("3") || version.equals("4")) {
+
+                if (ChunkMetadata.LEGACY_NODE_ID.equals(chunk.getNodeId())) {
+
+                    throw new IOException(
+                            "Distributed chunk requires a storage node");
+                }
+
+                props.setProperty(
+                        prefix + "nodeId",
+                        chunk.getNodeId()
+                );
+
+            } else if (!ChunkMetadata.LEGACY_NODE_ID.equals(chunk.getNodeId())) {
+
+                throw new IOException(
+                        "Cannot save distributed chunk as V2 metadata");
+            }
+
+            // V4: Save replica nodes
+            if (version.equals("4")) {
+
+                List<String> replicas = chunk.getReplicaNodeIds();
+
+                props.setProperty(
+                        prefix + "replicaCount",
+                        String.valueOf(replicas.size())
+                );
+
+                for (int i = 0; i < replicas.size(); i++) {
+
+                    props.setProperty(
+                            prefix + "replica." + i,
+                            replicas.get(i)
+                    );
+                }
+
+            } else if (!chunk.getReplicaNodeIds().isEmpty()) {
+
+                throw new IOException(
+                        "Older metadata versions do not support replicas");
+            }
+        }
+
+        // Persist complete metadata
+        writeStripes(manifest, props, version);
+
+        writeProperties(metadata.getFileId(), props);
+    }
 
     // Load file metadata
     public FileMetaData loadMetadata(String fileId)
@@ -243,58 +285,272 @@ public void saveDistributedManifest(FileManifest manifest)
     }
 
     public FileManifest loadManifest(String fileId)
-        throws IOException {
+            throws IOException {
 
-    Properties props = readProperties(fileId);
+        Properties props = readProperties(fileId);
 
-    String version = props.getProperty("version", "1");
+        String version = props.getProperty("version", "1");
 
-    if (!version.equals("2") && !version.equals("3")) {
+        if (!version.equals("2") &&
+                !version.equals("3") &&
+                !version.equals("4")) {
 
-        throw new IOException(
-                "Unsupported manifest version: " + version
+            throw new IOException(
+                    "Unsupported manifest version: " + version);
+        }
+
+        if (version.equals("4") &&
+                !"AES-256-GCM".equals(props.getProperty("encryption"))) {
+
+            throw new IOException("Unsupported encryption algorithm");
+        }
+
+        FileMetaData metadata = fromProperties(props);
+
+        List<ChunkMetadata> chunks = new ArrayList<>();
+
+        for (int i = 0; i < metadata.getTotalChunks(); i++) {
+
+            String prefix = "chunk." + i + ".";
+
+            int size = Integer.parseInt(
+                    props.getProperty(prefix + "size"));
+
+            String hash = props.getProperty(prefix + "hash");
+
+            ChunkMetadata chunk;
+
+            if (version.equals("3") || version.equals("4")) {
+
+                String nodeId = props.getProperty(prefix + "nodeId");
+
+                if (nodeId == null || nodeId.isBlank() ||
+                        ChunkMetadata.LEGACY_NODE_ID.equals(nodeId)) {
+                    throw new IOException("Invalid storage node ID");
+                }
+
+                List<String> replicas = new ArrayList<>();
+
+                if (version.equals("4")) {
+
+                    int replicaCount;
+
+                    try {
+
+                        replicaCount = Integer.parseInt(
+                                props.getProperty(prefix + "replicaCount", "0")
+                        );
+
+                    } catch (NumberFormatException e) {
+
+                        throw new IOException("Invalid replica count", e);
+                    }
+
+                    if (replicaCount < 0 || replicaCount > props.size()) {
+
+                        throw new IOException("Invalid replica count");
+                    }
+
+                    for (int j = 0; j < replicaCount; j++) {
+
+                        String replicaId = props.getProperty(
+                                prefix + "replica." + j
+                        );
+
+                        if (replicaId == null || replicaId.isBlank()) {
+
+                            throw new IOException("Missing replica node ID");
+                        }
+
+                        replicas.add(replicaId);
+                    }
+                }
+
+                chunk = new ChunkMetadata(
+                        i,
+                        size,
+                        hash,
+                        nodeId,
+                        replicas
+                );
+
+            } else {
+
+                chunk = new ChunkMetadata(i, size, hash);
+            }
+
+            chunks.add(chunk);
+        }
+
+        return new FileManifest(
+                metadata,
+                chunks,
+                readStripes(props, version)
         );
     }
+    private void writeStripes(
+            FileManifest manifest,
+            Properties props,
+            String version
+    ) throws IOException {
 
-    FileMetaData metadata = fromProperties(props);
+        List<StripeMetadata> stripes = manifest.getStripes();
 
-    List<ChunkMetadata> chunks = new ArrayList<>();
+        if (stripes.isEmpty()) {
+            return;
+        }
 
-    for (int i = 0; i < metadata.getTotalChunks(); i++) {
+        if (!version.equals("4")) {
 
-        String prefix = "chunk." + i + ".";
+            throw new IOException(
+                    "Erasure coding requires V4 metadata");
+        }
 
-        int size = Integer.parseInt(
-                props.getProperty(prefix + "size")
+        props.setProperty("erasure", "RS-2");
+
+        props.setProperty(
+                "stripeCount",
+                String.valueOf(stripes.size())
         );
 
-        String hash = props.getProperty(prefix + "hash");
+        for (StripeMetadata stripe : stripes) {
 
-        String nodeId = ChunkMetadata.LEGACY_NODE_ID;
+            String prefix =
+                    "stripe." + stripe.stripeIndex() + ".";
 
-        if (version.equals("3")) {
+            props.setProperty(
+                    prefix + "dataCount",
+                    String.valueOf(stripe.dataShardCount())
+            );
 
-            nodeId = props.getProperty(prefix + "nodeId");
+            for (int i = 0; i < stripe.dataShardCount(); i++) {
 
-            if (nodeId == null || nodeId.isBlank() ||
-                    nodeId.equals(ChunkMetadata.LEGACY_NODE_ID)) {
+                props.setProperty(
+                        prefix + "data." + i,
+                        String.valueOf(
+                                stripe.dataChunkIndices().get(i))
+                );
+            }
 
-                throw new IOException(
-                        "Invalid node ID for chunk " + i
+            props.setProperty(
+                    prefix + "parityCount",
+                    String.valueOf(stripe.parityShardCount())
+            );
+
+            for (int i = 0; i < stripe.parityShardCount(); i++) {
+
+                ChunkMetadata parity =
+                        stripe.parityChunks().get(i);
+
+                String p = prefix + "parity." + i + ".";
+
+                props.setProperty(
+                        p + "index",
+                        String.valueOf(parity.getChunkIndex())
+                );
+
+                props.setProperty(
+                        p + "size",
+                        String.valueOf(parity.getChunkSize())
+                );
+
+                props.setProperty(
+                        p + "hash",
+                        parity.getChunkHash()
+                );
+
+                props.setProperty(
+                        p + "nodeId",
+                        parity.getNodeId()
                 );
             }
         }
-
-        ChunkMetadata chunk = new ChunkMetadata(
-                i,
-                size,
-                hash,
-                nodeId
-        );
-
-        chunks.add(chunk);
     }
+    private List<StripeMetadata> readStripes(
+            Properties props,
+            String version
+    ) throws IOException {
 
-    return new FileManifest(metadata, chunks);
-}
+        List<StripeMetadata> stripes = new ArrayList<>();
+
+        try {
+
+            int count = Integer.parseInt(
+                    props.getProperty("stripeCount", "0")
+            );
+
+            if (count < 0 || count > props.size()) {
+
+                throw new IOException("Invalid stripe count");
+            }
+
+            if (count > 0 &&
+                    (!version.equals("4") ||
+                            !"RS-2".equals(props.getProperty("erasure")))) {
+
+                throw new IOException("Unsupported erasure format");
+            }
+
+            for (int i = 0; i < count; i++) {
+
+                String prefix = "stripe." + i + ".";
+
+                int dataCount = Integer.parseInt(
+                        props.getProperty(prefix + "dataCount"));
+
+                int parityCount = Integer.parseInt(
+                        props.getProperty(prefix + "parityCount"));
+
+                if (dataCount < 1 || dataCount > 2 ||
+                        parityCount < 1 || parityCount > 2) {
+
+                    throw new IOException("Invalid shard count");
+                }
+
+                List<Integer> dataIndices = new ArrayList<>();
+
+                List<ChunkMetadata> parityChunks =
+                        new ArrayList<>();
+
+                // Load data chunk indices
+                for (int j = 0; j < dataCount; j++) {
+
+                    dataIndices.add(
+                            Integer.parseInt(
+                                    props.getProperty(prefix + "data." + j)
+                            )
+                    );
+                }
+
+                // Load parity chunk metadata
+                for (int j = 0; j < parityCount; j++) {
+
+                    String p = prefix + "parity." + j + ".";
+
+                    ChunkMetadata parity = new ChunkMetadata(
+                            Integer.parseInt(
+                                    props.getProperty(p + "index")),
+                            Integer.parseInt(
+                                    props.getProperty(p + "size")),
+                            props.getProperty(p + "hash"),
+                            props.getProperty(p + "nodeId")
+                    );
+
+                    parityChunks.add(parity);
+                }
+
+                stripes.add(new StripeMetadata(
+                        i,
+                        dataIndices,
+                        parityChunks
+                ));
+            }
+
+            return stripes;
+
+        } catch (IllegalArgumentException e) {
+
+            throw new IOException("Invalid stripe metadata", e);
+        }
+    }
 }

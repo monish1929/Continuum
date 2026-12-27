@@ -21,6 +21,15 @@ import continuum.node.StorageNode;
 import continuum.allocation.NodeAllocator;
 import continuum.node.NodeRegistry;
 import java.nio.file.NoSuchFileException;
+import javax.crypto.SecretKey;
+import java.security.GeneralSecurityException;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import continuum.allocation.ReplicaAllocator;
+import continuum.model.StripeMetadata;
+import continuum.redundancy.ReedSolomonCodec;
+import java.util.Set;
+import java.util.HashSet;
 public class ChunkManager {
 
     private final Path storageRoot;
@@ -33,6 +42,11 @@ public class ChunkManager {
 
         this.storageRoot = storageRoot;
         this.chunkSize = chunkSize;
+    }
+    private byte[] createChunkAAD(String fileId, int chunkIndex) {
+
+        return (fileId + ":" + chunkIndex)
+                .getBytes(StandardCharsets.UTF_8);
     }
 
     public ChunkingResult splitFile(Path source, String fileId)
@@ -323,7 +337,7 @@ public class ChunkManager {
                 // TODO 4: Add node to writtenNodes
                 writtenNodes.add(node);
                 // TODO 5: Add ChunkMetadata to chunks
-                chunks.add(metadata);               
+                chunks.add(metadata);
                 fileSize += bytesRead;
 
                 chunkIndex++;
@@ -346,6 +360,195 @@ public class ChunkManager {
                     writtenNodes.get(i).deleteChunk(fileId, i);
 
                 } catch (IOException cleanupError) {
+
+                    e.addSuppressed(cleanupError);
+                }
+            }
+
+            throw e;
+        }
+    }
+    public ChunkingResult splitFileEncrypted(
+            Path source,
+            String fileId,
+            List<StorageNode> nodes,
+            NodeAllocator allocator,
+            SecretKey key
+    ) throws IOException, GeneralSecurityException {
+
+        return splitFileEncrypted(
+                source,
+                fileId,
+                nodes,
+                allocator,
+                key,
+                1
+        );
+    }
+    public ChunkingResult splitFileEncrypted(
+            Path source,
+            String fileId,
+            List<StorageNode> nodes,
+            NodeAllocator allocator,
+            SecretKey key,
+            int replicationFactor
+    ) throws IOException, GeneralSecurityException {
+
+        if (nodes == null || nodes.isEmpty()) {
+
+            throw new IOException("No storage nodes available");
+        }
+
+        List<StorageNode> availableNodes = List.copyOf(nodes);
+
+        if (replicationFactor <= 0 ||
+                replicationFactor > availableNodes.size()) {
+
+            throw new IllegalArgumentException(
+                    "Invalid replication factor");
+        }
+
+        EncryptionService encryptionService =
+                new EncryptionService();
+
+        ReplicaAllocator replicaAllocator =
+                new ReplicaAllocator();
+
+        int plaintextChunkSize = Math.min(
+                chunkSize,
+                (4 * 1024 * 1024) - 28
+        );
+
+        byte[] buffer = new byte[plaintextChunkSize];
+
+        int chunkIndex = 0;
+
+        long fileSize = 0;
+
+        List<ChunkMetadata> chunks = new ArrayList<>();
+
+        // Track individual chunk copies for rollback
+        record ChunkWrite(StorageNode node, int index) {}
+
+        List<ChunkWrite> writtenCopies = new ArrayList<>();
+
+        MessageDigest fileDigest =
+                MessageDigest.getInstance("SHA-256");
+
+        try (InputStream fis = Files.newInputStream(source)) {
+
+            while (true) {
+
+                int bytesRead = fis.readNBytes(
+                        buffer, 0, plaintextChunkSize
+                );
+
+                if (bytesRead == 0) {
+                    break;
+                }
+
+                if (chunkIndex >= 1_000_000) {
+                    throw new IOException("Chunk limit exceeded");
+                }
+
+                fileDigest.update(buffer, 0, bytesRead);
+
+                byte[] plaintext =
+                        Arrays.copyOf(buffer, bytesRead);
+
+                byte[] aad =
+                        createChunkAAD(fileId, chunkIndex);
+
+                // Encrypt only once
+                byte[] encrypted = encryptionService.encrypt(
+                        plaintext, key, aad
+                );
+
+                String chunkHash =
+                        HashUtils.sha256(encrypted);
+
+                // Select primary and replica nodes
+                List<StorageNode> selectedNodes;
+
+                if (replicationFactor == 1) {
+
+                    selectedNodes = List.of(
+                            allocator.selectNode(
+                                    availableNodes, chunkIndex)
+                    );
+
+                } else {
+
+                    selectedNodes = replicaAllocator.selectNodes(
+                            availableNodes,
+                            chunkIndex,
+                            replicationFactor
+                    );
+                }
+
+                String primaryNodeId =
+                        selectedNodes.get(0).getNodeId();
+
+                List<String> replicaNodeIds = new ArrayList<>();
+
+                for (int i = 1; i < selectedNodes.size(); i++) {
+
+                    replicaNodeIds.add(
+                            selectedNodes.get(i).getNodeId()
+                    );
+                }
+
+                ChunkMetadata metadata = new ChunkMetadata(
+                        chunkIndex,
+                        encrypted.length,
+                        chunkHash,
+                        primaryNodeId,
+                        replicaNodeIds
+                );
+
+                // Store identical encrypted bytes on all selected nodes
+                for (StorageNode node : selectedNodes) {
+
+                    writtenCopies.add(
+                            new ChunkWrite(node, chunkIndex)
+                    );
+
+                    node.storeChunk(
+                            fileId,
+                            chunkIndex,
+                            encrypted,
+                            encrypted.length
+                    );
+                }
+
+                chunks.add(metadata);
+
+                fileSize += bytesRead;
+
+                chunkIndex++;
+            }
+
+            String fileHash =
+                    HexFormat.of().formatHex(fileDigest.digest());
+
+            return new ChunkingResult(
+                    fileHash,
+                    fileSize,
+                    chunks
+            );
+
+        } catch (IOException |
+                 GeneralSecurityException |
+                 RuntimeException e) {
+
+            // Rollback all attempted copies
+            for (ChunkWrite copy : writtenCopies) {
+
+                try {
+
+                    copy.node().deleteChunk(fileId, copy.index());
+
+                } catch (IOException | RuntimeException cleanupError) {
 
                     e.addSuppressed(cleanupError);
                 }
@@ -555,43 +758,487 @@ public String calculateFileHashDistributed(
 
     return HexFormat.of().formatHex(md.digest());
 }
-public void deleteDistributedChunks(
-        FileManifest manifest,
-        NodeRegistry registry
-) throws IOException {
+    public void deleteDistributedChunks(
+            FileManifest manifest,
+            NodeRegistry registry
+    ) throws IOException {
 
-    String fileId =
-            manifest.getFileMetadata().getFileId();
+        String fileId =
+                manifest.getFileMetadata().getFileId();
 
-    IOException failure = null;
+        IOException failure = null;
 
-    for (ChunkMetadata chunk : manifest.getChunks()) {
+        // Include all data chunks
+        List<ChunkMetadata> allChunks =
+                new ArrayList<>(manifest.getChunks());
 
-        try {
+        // Include all parity chunks
+        for (StripeMetadata stripe : manifest.getStripes()) {
 
-            StorageNode node =
-                    registry.getNode(chunk.getNodeId());
+            allChunks.addAll(stripe.parityChunks());
+        }
 
-            node.deleteChunk(
-                    fileId,
-                    chunk.getChunkIndex()
-            );
+        // Delete every physical copy
+        for (ChunkMetadata chunk : allChunks) {
 
-        } catch (IOException | IllegalArgumentException e) {
+            for (String nodeId : chunk.getAllNodeIds()) {
 
-            if (failure == null) {
+                try {
 
-                failure = new IOException(
-                        "Distributed deletion incomplete"
-                );
+                    StorageNode node =
+                            registry.getNode(nodeId);
+
+                    node.deleteChunk(
+                            fileId,
+                            chunk.getChunkIndex()
+                    );
+
+                } catch (IOException | IllegalArgumentException e) {
+
+                    if (failure == null) {
+
+                        failure = new IOException(
+                                "Distributed deletion incomplete");
+                    }
+
+                    failure.addSuppressed(e);
+                }
             }
+        }
 
-            failure.addSuppressed(e);
+        if (failure != null) {
+            throw failure;
         }
     }
 
-    if (failure != null) {
+    public void reconstructFileEncrypted(
+            FileManifest manifest,
+            NodeRegistry registry,
+            OutputStream fos,
+            SecretKey key
+    ) throws IOException, GeneralSecurityException {
+
+        EncryptionService encryption = new EncryptionService();
+
+        FileMetaData metadata = manifest.getFileMetadata();
+
+        String fileId = metadata.getFileId();
+
+        long remaining = metadata.getFileSize();
+
+        int expectedIndex = 0;
+
+        for (ChunkMetadata chunk : manifest.getChunks()) {
+
+            int index = chunk.getChunkIndex();
+
+            if (index != expectedIndex++) {
+                throw new IOException("Invalid chunk order");
+            }
+
+            byte[] encrypted = readWithErasureRecovery(
+                    manifest,
+                    chunk,
+                    registry
+            );
+
+            // Recreate AAD
+            byte[] aad = createChunkAAD(fileId, index);
+
+            // Decrypt chunk
+            byte[] plaintext = encryption.decrypt(
+                    encrypted, key, aad
+            );
+
+            long expectedPlaintextSize = Math.min(
+                    metadata.getChunkSize(), remaining
+            );
+
+            if (plaintext.length != expectedPlaintextSize) {
+
+                throw new IOException(
+                        "Plaintext size mismatch: " + index);
+            }
+
+            // Write decrypted bytes to supplied stream
+            fos.write(plaintext);
+
+            remaining -= plaintext.length;
+        }
+
+        if (remaining != 0) {
+            throw new IOException("Incomplete file reconstruction");
+        }
+    }
+    public void reconstructFileEncrypted(
+            FileManifest manifest,
+            NodeRegistry registry,
+            Path destination,
+            SecretKey key
+    ) throws IOException, GeneralSecurityException {
+
+        try (OutputStream fos =
+                     Files.newOutputStream(destination)) {
+
+            reconstructFileEncrypted(
+                    manifest, registry, fos, key
+            );
+        }
+    }
+    private byte[] readVerifiedEncryptedChunk(
+            String fileId,
+            ChunkMetadata chunk,
+            NodeRegistry registry
+    ) throws IOException, NoSuchAlgorithmException {
+
+        int index = chunk.getChunkIndex();
+
+        int expectedSize = chunk.getChunkSize();
+
+        if (expectedSize <= 28 ||
+                expectedSize > 4 * 1024 * 1024) {
+
+            throw new IOException("Invalid encrypted chunk size");
+        }
+
+        IOException failure = new IOException(
+                "All copies unavailable or corrupted for chunk " + index
+        );
+
+        // Try primary first, followed by replicas
+        for (String nodeId : chunk.getAllNodeIds()) {
+
+            try {
+
+                StorageNode node = registry.getNode(nodeId);
+
+                byte[] encrypted;
+
+                try (InputStream fis =
+                             node.openChunk(fileId, index)) {
+
+                    encrypted = fis.readNBytes(expectedSize + 1);
+                }
+
+                // Verify chunk size
+                if (encrypted.length != expectedSize) {
+
+                    throw new IOException(
+                            "Chunk size mismatch on " + nodeId);
+                }
+
+                // Verify chunk hash
+                String actualHash = HashUtils.sha256(encrypted);
+
+                if (!actualHash.equalsIgnoreCase(chunk.getChunkHash())) {
+
+                    throw new IOException(
+                            "Chunk hash mismatch on " + nodeId);
+                }
+
+                // Valid copy found
+                return encrypted;
+
+            } catch (IOException | IllegalArgumentException e) {
+
+                failure.addSuppressed(e);
+
+                if (Thread.currentThread().isInterrupted()) {
+                    throw failure;
+                }
+
+                // Try the next replica
+            }
+        }
+
+        // No healthy copies available
         throw failure;
     }
+    public List<StripeMetadata> createErasureStripes(
+            String fileId,
+            List<ChunkMetadata> chunks,
+            List<StorageNode> nodes,
+            NodeRegistry registry,
+            int parityCount
+    ) throws IOException, NoSuchAlgorithmException {
+
+        if (parityCount < 1 || parityCount > 2 ||
+                nodes.size() < 2 + parityCount) {
+
+            throw new IllegalArgumentException(
+                    "Not enough nodes for erasure coding");
+        }
+
+        List<StripeMetadata> stripes = new ArrayList<>();
+
+        record ParityWrite(StorageNode node, int index) {}
+
+        List<ParityWrite> written = new ArrayList<>();
+
+        try {
+
+            // Process two data chunks per stripe
+            for (int start = 0; start < chunks.size(); start += 2) {
+
+                int stripeIndex = stripes.size();
+
+                ChunkMetadata first = chunks.get(start);
+
+                ChunkMetadata second =
+                        start + 1 < chunks.size()
+                                ? chunks.get(start + 1)
+                                : null;
+
+                // Retrieve encrypted data chunks
+                byte[] a = readVerifiedEncryptedChunk(
+                        fileId, first, registry);
+
+                byte[] b = second != null
+                        ? readVerifiedEncryptedChunk(
+                        fileId, second, registry)
+                        : new byte[0];
+
+                // Generate Reed-Solomon parity
+                byte[][] encoded = ReedSolomonCodec.encode(
+                        a, b, parityCount
+                );
+
+                List<Integer> dataIndices = new ArrayList<>();
+
+                Set<String> usedNodes = new HashSet<>();
+
+                dataIndices.add(first.getChunkIndex());
+
+                usedNodes.add(first.getNodeId());
+
+                if (second != null) {
+
+                    dataIndices.add(second.getChunkIndex());
+
+                    if (!usedNodes.add(second.getNodeId())) {
+
+                        throw new IOException(
+                                "Data shards share the same node");
+                    }
+                }
+
+                List<ChunkMetadata> parityMetadata =
+                        new ArrayList<>();
+
+                // Store parity shards
+                for (int i = 0; i < parityCount; i++) {
+
+                    StorageNode parityNode = null;
+
+                    // Select a different storage node
+                    for (StorageNode node : nodes) {
+
+                        if (usedNodes.add(node.getNodeId())) {
+
+                            parityNode = node;
+
+                            break;
+                        }
+                    }
+
+                    if (parityNode == null) {
+
+                        throw new IOException(
+                                "No distinct parity node available");
+                    }
+
+                    int parityIndex =
+                            1_000_000 + stripeIndex * 2 + i;
+
+                    byte[] parity = encoded[2 + i];
+
+                    ChunkMetadata metadata = new ChunkMetadata(
+                            parityIndex,
+                            parity.length,
+                            HashUtils.sha256(parity),
+                            parityNode.getNodeId()
+                    );
+
+                    written.add(
+                            new ParityWrite(parityNode, parityIndex)
+                    );
+
+                    parityNode.storeChunk(
+                            fileId,
+                            parityIndex,
+                            parity,
+                            parity.length
+                    );
+
+                    parityMetadata.add(metadata);
+                }
+
+                // Save stripe information
+                stripes.add(new StripeMetadata(
+                        stripeIndex,
+                        dataIndices,
+                        parityMetadata
+                ));
+            }
+
+            return List.copyOf(stripes);
+
+        } catch (IOException |
+                 NoSuchAlgorithmException |
+                 RuntimeException e) {
+
+            // Rollback attempted parity writes
+            for (ParityWrite copy : written) {
+
+                try {
+
+                    copy.node().deleteChunk(
+                            fileId, copy.index()
+                    );
+
+                } catch (IOException | RuntimeException cleanup) {
+
+                    e.addSuppressed(cleanup);
+                }
+            }
+
+            throw e;
+        }
+    }
+    private byte[] readWithErasureRecovery(
+            FileManifest manifest,
+            ChunkMetadata target,
+            NodeRegistry registry
+    ) throws IOException, NoSuchAlgorithmException {
+
+        String fileId =
+                manifest.getFileMetadata().getFileId();
+
+        try {
+
+            // Try normal read and replica fallback
+            return readVerifiedEncryptedChunk(
+                    fileId, target, registry);
+
+        } catch (IOException originalError) {
+
+            if (Thread.currentThread().isInterrupted()) {
+                throw originalError;
+            }
+
+            StripeMetadata stripe = null;
+
+            // Find the stripe containing the missing chunk
+            for (StripeMetadata item : manifest.getStripes()) {
+
+                if (item.dataChunkIndices()
+                        .contains(target.getChunkIndex())) {
+
+                    stripe = item;
+
+                    break;
+                }
+            }
+
+            if (stripe == null) {
+                throw originalError;
+            }
+
+            int shardSize =
+                    stripe.parityChunks().get(0).getChunkSize();
+
+            byte[][] shards =
+                    new byte[2 + stripe.parityShardCount()][];
+
+            int targetPosition = stripe.dataChunkIndices()
+                    .indexOf(target.getChunkIndex());
+
+            // Retrieve surviving data shards
+            for (int i = 0; i < stripe.dataShardCount(); i++) {
+
+                if (i == targetPosition) {
+                    continue;
+                }
+
+                ChunkMetadata data = manifest.getChunks().get(
+                        stripe.dataChunkIndices().get(i)
+                );
+
+                try {
+
+                    byte[] bytes = readVerifiedEncryptedChunk(
+                            fileId, data, registry);
+
+                    shards[i] = Arrays.copyOf(bytes, shardSize);
+
+                } catch (IOException e) {
+
+                    originalError.addSuppressed(e);
+
+                    if (Thread.currentThread().isInterrupted()) {
+                        throw originalError;
+                    }
+                }
+            }
+
+            // Handle a stripe with only one actual data chunk
+            if (stripe.dataShardCount() == 1) {
+
+                shards[1] = new byte[shardSize];
+            }
+
+            // Retrieve surviving parity shards
+            for (int i = 0; i < stripe.parityShardCount(); i++) {
+
+                try {
+
+                    shards[2 + i] = readVerifiedEncryptedChunk(
+                            fileId,
+                            stripe.parityChunks().get(i),
+                            registry
+                    );
+
+                } catch (IOException e) {
+
+                    originalError.addSuppressed(e);
+
+                    if (Thread.currentThread().isInterrupted()) {
+                        throw originalError;
+                    }
+                }
+            }
+
+            byte[][] recovered;
+
+            try {
+
+                // Recover missing shards
+                recovered = ReedSolomonCodec.recover(shards);
+
+            } catch (IllegalArgumentException e) {
+
+                originalError.addSuppressed(e);
+
+                throw originalError;
+            }
+
+            // Remove padding from recovered ciphertext
+            byte[] restored = Arrays.copyOf(
+                    recovered[targetPosition],
+                    target.getChunkSize()
+            );
+
+            // Verify recovered hash
+            if (!HashUtils.sha256(restored)
+                    .equalsIgnoreCase(target.getChunkHash())) {
+
+                throw new IOException(
+                        "Recovered chunk failed integrity verification");
+            }
+
+            return restored;
+        }
+    }
+
 }
-}
+

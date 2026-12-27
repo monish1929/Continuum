@@ -13,6 +13,10 @@ storage/
 nodes/
 downloads/
 *.bin
-
-# Environment secrets
+# Cryptographic secrets
+keys/
+*.p12
+*.pfx
+*.jks
 .env
+# Environment secrets

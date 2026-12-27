@@ -6,32 +6,49 @@ import continuum.model.ChunkMetadata;
 import continuum.model.ChunkingResult;
 import continuum.model.ChunkVerificationResult;
 import continuum.model.IntegrityReport;
+import continuum.model.StripeMetadata;
+
 import continuum.util.HashUtils;
 
+import continuum.node.NodeHealthMonitor;
+import continuum.node.NodeHealthStatus;
+import continuum.node.StorageNode;
+import continuum.node.NodeRegistry;
+
+import continuum.allocation.NodeAllocator;
+import continuum.allocation.RoundRobinAllocator;
+
+import javax.crypto.SecretKey;
+
 import java.io.IOException;
+import java.io.OutputStream;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
+
+import java.security.GeneralSecurityException;
 import java.security.NoSuchAlgorithmException;
+import java.security.DigestOutputStream;
+import java.security.MessageDigest;
+
 import java.time.Instant;
+
 import java.util.List;
 import java.util.ArrayList;
 import java.util.UUID;
+import java.util.HexFormat;
+import java.util.Map;
+import java.util.HashMap;
+import java.util.Objects;
 
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.ExecutionException;
-import continuum.node.NodeHealthMonitor;
-import continuum.node.NodeHealthStatus;
+
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
-import continuum.node.StorageNode;
-import continuum.node.NodeRegistry;
-import continuum.allocation.NodeAllocator;
-import continuum.allocation.RoundRobinAllocator;
-import java.util.Map;
-import java.util.HashMap;
-import java.util.Objects;
+
 public class StorageEngine {
 
     private static final int DEFAULT_THREAD_COUNT = 4;
@@ -39,63 +56,61 @@ public class StorageEngine {
     private final ChunkManager chunkManager;
     private final MetadataManager metadataManager;
     private final int chunkSize;
-    private final NodeRegistry nodeRegistry;
 
+    private final NodeRegistry nodeRegistry;
     private final NodeAllocator allocator;
-    private final ReentrantReadWriteLock storageLock = new ReentrantReadWriteLock();
+
+    private final ReentrantReadWriteLock storageLock =
+            new ReentrantReadWriteLock();
 
     private final Lock readLock = storageLock.readLock();
 
     private final Lock writeLock = storageLock.writeLock();
 
-    private ChunkVerificationResult verifyStoredChunk(
-            String fileId,
-            ChunkMetadata chunk) {
-
-        if (ChunkMetadata.LEGACY_NODE_ID.equals(
-                chunk.getNodeId())) {
-
-            return chunkManager.verifyChunkDetailed(
-                    fileId, chunk);
-        }
-
-        return chunkManager.verifyChunkDistributed(
-                fileId, chunk, nodeRegistry);
-    }
-
-    // Existing V2-compatible constructor
-    public StorageEngine(Path storageRoot, int chunkSize)
-            throws IOException {
+    // V1/V2 compatible constructor
+    public StorageEngine(
+            Path storageRoot,
+            int chunkSize
+    ) throws IOException {
 
         this(
                 storageRoot,
                 chunkSize,
                 new NodeRegistry(),
-                new RoundRobinAllocator());
+                new RoundRobinAllocator()
+        );
     }
 
-    // V3 constructor
+    // Distributed storage constructor
     public StorageEngine(
             Path storageRoot,
             int chunkSize,
             NodeRegistry nodeRegistry,
-            NodeAllocator allocator) throws IOException {
+            NodeAllocator allocator
+    ) throws IOException {
 
         this.chunkSize = chunkSize;
 
-        this.nodeRegistry = Objects.requireNonNull(nodeRegistry);
+        this.nodeRegistry =
+                Objects.requireNonNull(nodeRegistry);
 
-        this.allocator = Objects.requireNonNull(allocator);
+        this.allocator =
+                Objects.requireNonNull(allocator);
 
         this.chunkManager = new ChunkManager(
                 storageRoot.resolve("chunks"),
-                chunkSize);
+                chunkSize
+        );
 
         this.metadataManager = new MetadataManager(
-                storageRoot.resolve("metadata"));
+                storageRoot.resolve("metadata")
+        );
     }
 
-    // Upload file - Write lock
+    // ==================================================
+    // LOCAL STORAGE UPLOAD
+    // ==================================================
+
     public FileMetaData upload(Path source)
             throws IOException, NoSuchAlgorithmException {
 
@@ -104,17 +119,20 @@ public class StorageEngine {
         try {
 
             if (!Files.isRegularFile(source)) {
+
                 throw new IOException(
                         "Invalid source file: " + source);
             }
 
             String fileId = UUID.randomUUID().toString();
 
-            String fileName = source.getFileName().toString();
+            String fileName =
+                    source.getFileName().toString();
 
             try {
 
-                ChunkingResult result = chunkManager.splitFile(source, fileId);
+                ChunkingResult result =
+                        chunkManager.splitFile(source, fileId);
 
                 for (ChunkMetadata chunk : result.chunks()) {
 
@@ -137,27 +155,37 @@ public class StorageEngine {
                         chunkSize,
                         result.totalChunks(),
                         result.fileHash(),
-                        Instant.now());
+                        Instant.now()
+                );
 
                 FileManifest manifest = new FileManifest(
                         metadata,
-                        result.chunks());
+                        result.chunks()
+                );
 
                 metadataManager.saveManifest(manifest);
 
                 return metadata;
 
-            } catch (IOException | NoSuchAlgorithmException | RuntimeException e) {
+            } catch (IOException |
+                     NoSuchAlgorithmException |
+                     RuntimeException e) {
 
                 try {
+
                     chunkManager.deleteChunks(fileId);
+
                 } catch (IOException cleanupError) {
+
                     e.addSuppressed(cleanupError);
                 }
 
                 try {
+
                     metadataManager.deleteMetadata(fileId);
+
                 } catch (IOException cleanupError) {
+
                     e.addSuppressed(cleanupError);
                 }
 
@@ -170,9 +198,14 @@ public class StorageEngine {
         }
     }
 
-    // Download file - Read lock
-    public void download(String fileId, Path destination)
-            throws IOException, NoSuchAlgorithmException {
+    // ==================================================
+    // V1/V2/V3 DOWNLOAD
+    // ==================================================
+
+    public void download(
+            String fileId,
+            Path destination
+    ) throws IOException, NoSuchAlgorithmException {
 
         readLock.lock();
 
@@ -180,35 +213,52 @@ public class StorageEngine {
 
             validateFileId(fileId);
 
-            FileMetaData metadata = metadataManager.loadMetadata(fileId);
+            FileMetaData metadata =
+                    metadataManager.loadMetadata(fileId);
 
             if (!fileId.equals(metadata.getFileId())) {
+
                 throw new IOException("File ID mismatch");
             }
 
-            String version = metadataManager.getMetadataVersion(fileId);
+            String version =
+                    metadataManager.getMetadataVersion(fileId);
 
-            if (Files.exists(destination)) {
-                throw new IOException("Destination already exists");
+            if (version.equals("4")) {
+
+                throw new IOException(
+                        "Use downloadEncrypted for V4 files");
             }
 
-            Path parent = destination.toAbsolutePath().getParent();
+            if (Files.exists(destination)) {
+
+                throw new IOException(
+                        "Destination already exists");
+            }
+
+            Path parent =
+                    destination.toAbsolutePath().getParent();
 
             Files.createDirectories(parent);
 
             Path temporary = Files.createTempFile(
-                    parent, "continuum-", ".tmp");
+                    parent,
+                    "continuum-",
+                    ".tmp"
+            );
 
             try {
 
                 if (version.equals("3")) {
 
-                    FileManifest manifest = metadataManager.loadManifest(fileId);
+                    FileManifest manifest =
+                            metadataManager.loadManifest(fileId);
 
                     chunkManager.reconstructFileDistributed(
                             manifest,
                             nodeRegistry,
-                            temporary);
+                            temporary
+                    );
 
                 } else if (version.equals("1") ||
                         version.equals("2")) {
@@ -216,7 +266,8 @@ public class StorageEngine {
                     chunkManager.reconstructFile(
                             fileId,
                             metadata.getTotalChunks(),
-                            temporary);
+                            temporary
+                    );
 
                 } else {
 
@@ -224,7 +275,8 @@ public class StorageEngine {
                             "Unsupported metadata version: " + version);
                 }
 
-                String recoveredHash = HashUtils.sha256(temporary);
+                String recoveredHash =
+                        HashUtils.sha256(temporary);
 
                 if (!metadata.getFileHash()
                         .equalsIgnoreCase(recoveredHash)) {
@@ -246,7 +298,10 @@ public class StorageEngine {
         }
     }
 
-    // List files - Read lock
+    // ==================================================
+    // LIST FILES
+    // ==================================================
+
     public List<FileMetaData> listFiles()
             throws IOException {
 
@@ -262,7 +317,10 @@ public class StorageEngine {
         }
     }
 
-    // Delete file - Write lock
+    // ==================================================
+    // V1/V2/V3 DELETE
+    // ==================================================
+
     public void delete(String fileId)
             throws IOException {
 
@@ -272,22 +330,38 @@ public class StorageEngine {
 
             validateFileId(fileId);
 
-            metadataManager.loadMetadata(fileId);
+            FileMetaData metadata =
+                    metadataManager.loadMetadata(fileId);
 
-            String version = metadataManager.getMetadataVersion(fileId);
+            if (!fileId.equals(metadata.getFileId())) {
+
+                throw new IOException("File ID mismatch");
+            }
+
+            String version =
+                    metadataManager.getMetadataVersion(fileId);
+
+            if (version.equals("4")) {
+
+                throw new IOException(
+                        "Use deleteEncrypted for V4 files");
+            }
 
             if (version.equals("3")) {
 
-                FileManifest manifest = metadataManager.loadManifest(fileId);
+                FileManifest manifest =
+                        metadataManager.loadManifest(fileId);
 
                 if (!fileId.equals(
                         manifest.getFileMetadata().getFileId())) {
+
                     throw new IOException("File ID mismatch");
                 }
 
                 chunkManager.deleteDistributedChunks(
                         manifest,
-                        nodeRegistry);
+                        nodeRegistry
+                );
 
             } else if (version.equals("1") ||
                     version.equals("2")) {
@@ -308,7 +382,10 @@ public class StorageEngine {
         }
     }
 
-    // Whole-file streaming verification - Read lock
+    // ==================================================
+    // V1/V2/V3 WHOLE-FILE VERIFICATION
+    // ==================================================
+
     public boolean verify(String fileId)
             throws IOException, NoSuchAlgorithmException {
 
@@ -318,31 +395,50 @@ public class StorageEngine {
 
             validateFileId(fileId);
 
-            FileMetaData metadata = metadataManager.loadMetadata(fileId);
+            FileMetaData metadata =
+                    metadataManager.loadMetadata(fileId);
 
-            String version = metadataManager.getMetadataVersion(fileId);
+            if (!fileId.equals(metadata.getFileId())) {
+
+                throw new IOException("File ID mismatch");
+            }
+
+            String version =
+                    metadataManager.getMetadataVersion(fileId);
+
+            if (version.equals("4")) {
+
+                throw new IOException(
+                        "Use verifyEncrypted for V4 files");
+            }
 
             String actualHash;
 
             if (version.equals("3")) {
 
-                FileManifest manifest = metadataManager.loadManifest(fileId);
+                FileManifest manifest =
+                        metadataManager.loadManifest(fileId);
 
                 if (!fileId.equals(
                         manifest.getFileMetadata().getFileId())) {
+
                     throw new IOException("File ID mismatch");
                 }
 
-                actualHash = chunkManager.calculateFileHashDistributed(
-                        manifest,
-                        nodeRegistry);
+                actualHash =
+                        chunkManager.calculateFileHashDistributed(
+                                manifest,
+                                nodeRegistry
+                        );
 
             } else if (version.equals("1") ||
                     version.equals("2")) {
 
-                actualHash = chunkManager.calculateFileHash(
-                        fileId,
-                        metadata.getTotalChunks());
+                actualHash =
+                        chunkManager.calculateFileHash(
+                                fileId,
+                                metadata.getTotalChunks()
+                        );
 
             } else {
 
@@ -359,10 +455,14 @@ public class StorageEngine {
         }
     }
 
-    // Validate UUID
+    // ==================================================
+    // UUID VALIDATION
+    // ==================================================
+
     private void validateFileId(String fileId) {
 
         if (fileId == null) {
+
             throw new IllegalArgumentException(
                     "File ID is required");
         }
@@ -372,6 +472,7 @@ public class StorageEngine {
             UUID uuid = UUID.fromString(fileId);
 
             if (!uuid.toString().equals(fileId)) {
+
                 throw new IllegalArgumentException();
             }
 
@@ -382,7 +483,33 @@ public class StorageEngine {
         }
     }
 
-    // Sequential chunk verification - Read lock
+    // ==================================================
+    // CHUNK VERIFICATION HELPER
+    // ==================================================
+
+    private ChunkVerificationResult verifyStoredChunk(
+            String fileId,
+            ChunkMetadata chunk) {
+
+        if (ChunkMetadata.LEGACY_NODE_ID.equals(
+                chunk.getNodeId())) {
+
+            return chunkManager.verifyChunkDetailed(
+                    fileId, chunk
+            );
+        }
+
+        return chunkManager.verifyChunkDistributed(
+                fileId,
+                chunk,
+                nodeRegistry
+        );
+    }
+
+    // ==================================================
+    // SEQUENTIAL VERIFICATION
+    // ==================================================
+
     public IntegrityReport verifyFileDetailed(String fileId)
             throws IOException {
 
@@ -392,15 +519,23 @@ public class StorageEngine {
 
             validateFileId(fileId);
 
-            FileManifest manifest = metadataManager.loadManifest(fileId);
+            FileManifest manifest =
+                    metadataManager.loadManifest(fileId);
 
-            List<ChunkVerificationResult> results = new ArrayList<>();
+            if (!fileId.equals(
+                    manifest.getFileMetadata().getFileId())) {
+
+                throw new IOException("File ID mismatch");
+            }
+
+            List<ChunkVerificationResult> results =
+                    new ArrayList<>();
 
             for (ChunkMetadata chunk : manifest.getChunks()) {
 
-                ChunkVerificationResult result = verifyStoredChunk(fileId, chunk);
-
-                results.add(result);
+                results.add(
+                        verifyStoredChunk(fileId, chunk)
+                );
             }
 
             return new IntegrityReport(fileId, results);
@@ -411,10 +546,14 @@ public class StorageEngine {
         }
     }
 
-    // Parallel chunk verification - Read lock
+    // ==================================================
+    // PARALLEL VERIFICATION
+    // ==================================================
+
     public IntegrityReport verifyFileParallel(
-            String fileId, int threadCount)
-            throws IOException {
+            String fileId,
+            int threadCount
+    ) throws IOException {
 
         readLock.lock();
 
@@ -423,36 +562,51 @@ public class StorageEngine {
             validateFileId(fileId);
 
             if (threadCount <= 0) {
+
                 throw new IllegalArgumentException(
                         "Thread count must be positive");
             }
 
-            FileManifest manifest = metadataManager.loadManifest(fileId);
+            FileManifest manifest =
+                    metadataManager.loadManifest(fileId);
 
-            List<Future<ChunkVerificationResult>> futures = new ArrayList<>();
+            if (!fileId.equals(
+                    manifest.getFileMetadata().getFileId())) {
 
-            List<ChunkVerificationResult> results = new ArrayList<>();
+                throw new IOException("File ID mismatch");
+            }
 
-            try (ExecutorService executor = Executors.newFixedThreadPool(threadCount)) {
+            List<Future<ChunkVerificationResult>> futures =
+                    new ArrayList<>();
+
+            List<ChunkVerificationResult> results =
+                    new ArrayList<>();
+
+            try (ExecutorService executor =
+                         Executors.newFixedThreadPool(threadCount)) {
 
                 try {
 
-                    // Submit all verification tasks
-                    for (ChunkMetadata chunk : manifest.getChunks()) {
+                    for (ChunkMetadata chunk :
+                            manifest.getChunks()) {
 
-                        Future<ChunkVerificationResult> future = executor
-                                .submit(() -> verifyStoredChunk(fileId, chunk));
+                        Future<ChunkVerificationResult> future =
+                                executor.submit(
+                                        () -> verifyStoredChunk(
+                                                fileId, chunk)
+                                );
 
                         futures.add(future);
                     }
 
-                    // Collect verification results
-                    for (Future<ChunkVerificationResult> future : futures) {
+                    for (Future<ChunkVerificationResult> future :
+                            futures) {
 
                         results.add(future.get());
                     }
 
-                    return new IntegrityReport(fileId, results);
+                    return new IntegrityReport(
+                            fileId, results);
 
                 } catch (InterruptedException e) {
 
@@ -479,13 +633,16 @@ public class StorageEngine {
         }
     }
 
-    // Parallel verification with default thread count
     public IntegrityReport verifyFileParallel(String fileId)
             throws IOException {
 
         return verifyFileParallel(
                 fileId, DEFAULT_THREAD_COUNT);
     }
+
+    // ==================================================
+    // V1 TO V2 METADATA MIGRATION
+    // ==================================================
 
     public boolean migrateFile(String fileId)
             throws IOException, NoSuchAlgorithmException {
@@ -496,24 +653,29 @@ public class StorageEngine {
 
             validateFileId(fileId);
 
-            String version = metadataManager.getMetadataVersion(fileId);
+            String version =
+                    metadataManager.getMetadataVersion(fileId);
 
             if (version.equals("2")) {
                 return false;
             }
 
             if (!version.equals("1")) {
+
                 throw new IOException(
                         "Unsupported metadata version: " + version);
             }
 
-            FileMetaData metadata = metadataManager.loadMetadata(fileId);
+            FileMetaData metadata =
+                    metadataManager.loadMetadata(fileId);
 
             if (!fileId.equals(metadata.getFileId())) {
+
                 throw new IOException("File ID mismatch");
             }
 
-            FileManifest manifest = chunkManager.buildManifest(metadata);
+            FileManifest manifest =
+                    chunkManager.buildManifest(metadata);
 
             metadataManager.saveManifest(manifest);
 
@@ -525,6 +687,10 @@ public class StorageEngine {
         }
     }
 
+    // ==================================================
+    // V3 DISTRIBUTED UPLOAD
+    // ==================================================
+
     public FileMetaData uploadDistributed(Path source)
             throws IOException, NoSuchAlgorithmException {
 
@@ -533,47 +699,60 @@ public class StorageEngine {
 
     public FileMetaData uploadDistributed(
             Path source,
-            NodeHealthMonitor monitor)
-            throws IOException, NoSuchAlgorithmException {
+            NodeHealthMonitor monitor
+    ) throws IOException, NoSuchAlgorithmException {
 
         writeLock.lock();
 
         try {
 
             if (!Files.isRegularFile(source)) {
+
                 throw new IOException(
                         "Invalid source file: " + source);
             }
 
-            String fileId = UUID.randomUUID().toString();
+            String fileId =
+                    UUID.randomUUID().toString();
 
-            String fileName = source.getFileName().toString();
+            String fileName =
+                    source.getFileName().toString();
 
-            // Select only available storage nodes
-            List<StorageNode> nodes = nodeRegistry.getAllNodes()
-                    .stream()
-                    .filter(node -> !ChunkMetadata.LEGACY_NODE_ID.equals(
-                            node.getNodeId()))
-                    .filter(node -> monitor == null ||
-                            monitor.getStatus(node.getNodeId())
-                                    == NodeHealthStatus.UP)
-                    .toList();
+            // Select available nodes
+            List<StorageNode> nodes =
+                    nodeRegistry.getAllNodes()
+                            .stream()
+                            .filter(node ->
+                                    !ChunkMetadata.LEGACY_NODE_ID
+                                            .equals(node.getNodeId()))
+                            .filter(node ->
+                                    monitor == null ||
+                                            monitor.getStatus(node.getNodeId())
+                                                    == NodeHealthStatus.UP)
+                            .toList();
 
             if (nodes.isEmpty()) {
-                throw new IOException("No available storage nodes");
+
+                throw new IOException(
+                        "No available storage nodes");
             }
 
-            Map<String, StorageNode> nodeMap = new HashMap<>();
+            Map<String, StorageNode> nodeMap =
+                    new HashMap<>();
 
             for (StorageNode node : nodes) {
-                nodeMap.put(node.getNodeId(), node);
+
+                nodeMap.put(
+                        node.getNodeId(), node);
             }
 
-            ChunkingResult result = chunkManager.splitFileDistributed(
-                    source,
-                    fileId,
-                    nodes,
-                    allocator);
+            ChunkingResult result =
+                    chunkManager.splitFileDistributed(
+                            source,
+                            fileId,
+                            nodes,
+                            allocator
+                    );
 
             try {
 
@@ -584,36 +763,45 @@ public class StorageEngine {
                         chunkSize,
                         result.totalChunks(),
                         result.fileHash(),
-                        Instant.now());
+                        Instant.now()
+                );
 
                 FileManifest manifest = new FileManifest(
                         metadata,
-                        result.chunks());
+                        result.chunks()
+                );
 
-                metadataManager.saveDistributedManifest(manifest);
+                metadataManager.saveDistributedManifest(
+                        manifest);
 
                 return metadata;
 
             } catch (IOException | RuntimeException e) {
 
                 try {
+
                     metadataManager.deleteMetadata(fileId);
+
                 } catch (IOException cleanupError) {
+
                     e.addSuppressed(cleanupError);
                 }
 
-                // Rollback if metadata saving fails
                 for (ChunkMetadata chunk : result.chunks()) {
 
                     try {
 
-                        StorageNode node = nodeMap.get(chunk.getNodeId());
+                        StorageNode node =
+                                nodeMap.get(chunk.getNodeId());
 
                         node.deleteChunk(
                                 fileId,
-                                chunk.getChunkIndex());
+                                chunk.getChunkIndex()
+                        );
 
-                    } catch (IOException cleanupError) {
+                    } catch (IOException |
+                             RuntimeException cleanupError) {
+
                         e.addSuppressed(cleanupError);
                     }
                 }
@@ -627,4 +815,494 @@ public class StorageEngine {
         }
     }
 
+    // ==================================================
+    // V4 NORMAL ENCRYPTED UPLOAD
+    // ==================================================
+
+    public FileMetaData uploadEncrypted(
+            Path source,
+            KeyManager keyManager
+    ) throws IOException, GeneralSecurityException {
+
+        return uploadProtected(
+                source,
+                keyManager,
+                1,
+                0
+        );
+    }
+
+    // ==================================================
+    // V4 REPLICATED ENCRYPTED UPLOAD
+    // ==================================================
+
+    public FileMetaData uploadEncrypted(
+            Path source,
+            KeyManager keyManager,
+            int replicationFactor
+    ) throws IOException, GeneralSecurityException {
+
+        return uploadProtected(
+                source,
+                keyManager,
+                replicationFactor,
+                0
+        );
+    }
+
+    // ==================================================
+    // V4 ERASURE-CODED UPLOAD
+    // ==================================================
+
+    public FileMetaData uploadErasureCoded(
+            Path source,
+            KeyManager keyManager,
+            int parityCount
+    ) throws IOException, GeneralSecurityException {
+
+        if (parityCount < 1 || parityCount > 2) {
+
+            throw new IllegalArgumentException(
+                    "Parity count must be 1 or 2");
+        }
+
+        return uploadProtected(
+                source,
+                keyManager,
+                1,
+                parityCount
+        );
+    }
+
+    // ==================================================
+    // V4 COMMON PROTECTED UPLOAD
+    // ==================================================
+
+    private FileMetaData uploadProtected(
+            Path source,
+            KeyManager keyManager,
+            int replicationFactor,
+            int parityCount
+    ) throws IOException, GeneralSecurityException {
+
+        writeLock.lock();
+
+        try {
+
+            Objects.requireNonNull(keyManager);
+
+            if (!Files.isRegularFile(source)) {
+
+                throw new IOException(
+                        "Invalid source file: " + source);
+            }
+
+            List<StorageNode> nodes =
+                    nodeRegistry.getAllNodes()
+                            .stream()
+                            .filter(node ->
+                                    !ChunkMetadata.LEGACY_NODE_ID
+                                            .equals(node.getNodeId()))
+                            .toList();
+
+            if (nodes.isEmpty()) {
+
+                throw new IOException(
+                        "No storage nodes available");
+            }
+
+            if (replicationFactor <= 0 ||
+                    replicationFactor > nodes.size()) {
+
+                throw new IllegalArgumentException(
+                        "Invalid replication factor");
+            }
+
+            if (parityCount < 0 || parityCount > 2) {
+
+                throw new IllegalArgumentException(
+                        "Invalid parity count");
+            }
+
+            if (parityCount > 0 &&
+                    (replicationFactor != 1 ||
+                            nodes.size() < 2 + parityCount)) {
+
+                throw new IOException(
+                        "Insufficient nodes for erasure coding");
+            }
+
+            String fileId =
+                    UUID.randomUUID().toString();
+
+            String fileName =
+                    source.getFileName().toString();
+
+            EncryptionService encryption =
+                    new EncryptionService();
+
+            SecretKey key =
+                    encryption.generateKey();
+
+            Map<String, StorageNode> nodeMap =
+                    new HashMap<>();
+
+            for (StorageNode node : nodes) {
+
+                nodeMap.put(node.getNodeId(), node);
+            }
+
+            ChunkingResult result = null;
+
+            List<StripeMetadata> stripes = List.of();
+
+            boolean keySaved = false;
+
+            try {
+
+                // Persist encryption key
+                keyManager.saveKey(fileId, key);
+
+                keySaved = true;
+
+                // Encrypt and distribute data chunks
+                result = chunkManager.splitFileEncrypted(
+                        source,
+                        fileId,
+                        nodes,
+                        parityCount > 0
+                                ? new RoundRobinAllocator()
+                                : allocator,
+                        key,
+                        replicationFactor
+                );
+
+                // Generate and distribute parity
+                if (parityCount > 0) {
+
+                    stripes =
+                            chunkManager.createErasureStripes(
+                                    fileId,
+                                    result.chunks(),
+                                    nodes,
+                                    nodeRegistry,
+                                    parityCount
+                            );
+                }
+
+                int plaintextChunkSize = Math.min(
+                        chunkSize,
+                        (4 * 1024 * 1024) - 28
+                );
+
+                // Create file metadata
+                FileMetaData metadata = new FileMetaData(
+                        fileId,
+                        fileName,
+                        result.fileSize(),
+                        plaintextChunkSize,
+                        result.totalChunks(),
+                        result.fileHash(),
+                        Instant.now()
+                );
+
+                // Create manifest with optional stripes
+                FileManifest manifest = new FileManifest(
+                        metadata,
+                        result.chunks(),
+                        stripes
+                );
+
+                // Persist metadata
+                metadataManager.saveEncryptedManifest(
+                        manifest);
+
+                return metadata;
+
+            } catch (IOException |
+                     GeneralSecurityException |
+                     RuntimeException e) {
+
+                // Remove incomplete metadata
+                try {
+
+                    metadataManager.deleteMetadata(fileId);
+
+                } catch (IOException cleanupError) {
+
+                    e.addSuppressed(cleanupError);
+
+                    // Preserve data and key if metadata
+                    // could not be removed.
+                    throw e;
+                }
+
+                // Rollback data, replicas and parity
+                if (result != null) {
+
+                    List<ChunkMetadata> cleanupChunks =
+                            new ArrayList<>(result.chunks());
+
+                    for (StripeMetadata stripe : stripes) {
+
+                        cleanupChunks.addAll(
+                                stripe.parityChunks());
+                    }
+
+                    for (ChunkMetadata chunk : cleanupChunks) {
+
+                        for (String nodeId :
+                                chunk.getAllNodeIds()) {
+
+                            try {
+
+                                StorageNode node =
+                                        nodeMap.get(nodeId);
+
+                                if (node == null) {
+
+                                    throw new IOException(
+                                            "Rollback node unavailable: "
+                                                    + nodeId);
+                                }
+
+                                node.deleteChunk(
+                                        fileId,
+                                        chunk.getChunkIndex()
+                                );
+
+                            } catch (IOException |
+                                     RuntimeException cleanupError) {
+
+                                e.addSuppressed(cleanupError);
+                            }
+                        }
+                    }
+                }
+
+                // Remove unused encryption key
+                if (keySaved) {
+
+                    try {
+
+                        keyManager.deleteKey(fileId);
+
+                    } catch (IOException |
+                             GeneralSecurityException cleanupError) {
+
+                        e.addSuppressed(cleanupError);
+                    }
+                }
+
+                throw e;
+            }
+
+        } finally {
+
+            writeLock.unlock();
+        }
+    }
+
+    // ==================================================
+    // V4 ENCRYPTED DOWNLOAD
+    // ==================================================
+
+    public void downloadEncrypted(
+            String fileId,
+            Path destination,
+            KeyManager keyManager
+    ) throws IOException, GeneralSecurityException {
+
+        readLock.lock();
+
+        try {
+
+            validateFileId(fileId);
+
+            String version =
+                    metadataManager.getMetadataVersion(fileId);
+
+            if (!version.equals("4")) {
+
+                throw new IOException(
+                        "File does not use V4 encryption");
+            }
+
+            FileManifest manifest =
+                    metadataManager.loadManifest(fileId);
+
+            if (!fileId.equals(
+                    manifest.getFileMetadata().getFileId())) {
+
+                throw new IOException(
+                        "Manifest file ID mismatch");
+            }
+
+            if (Files.exists(destination)) {
+
+                throw new IOException(
+                        "Destination already exists");
+            }
+
+            SecretKey key = keyManager.getKey(fileId);
+
+            Path parent =
+                    destination.toAbsolutePath().getParent();
+
+            Files.createDirectories(parent);
+
+            Path temporary = Files.createTempFile(
+                    parent,
+                    "continuum-decrypt-",
+                    ".tmp"
+            );
+
+            try {
+
+                // Supports replicas and erasure recovery
+                chunkManager.reconstructFileEncrypted(
+                        manifest,
+                        nodeRegistry,
+                        temporary,
+                        key
+                );
+
+                String actualHash =
+                        HashUtils.sha256(temporary);
+
+                String expectedHash =
+                        manifest.getFileMetadata().getFileHash();
+
+                if (!expectedHash.equalsIgnoreCase(actualHash)) {
+
+                    throw new IOException(
+                            "Recovered file integrity check failed");
+                }
+
+                Files.move(temporary, destination);
+
+            } finally {
+
+                Files.deleteIfExists(temporary);
+            }
+
+        } finally {
+
+            readLock.unlock();
+        }
+    }
+
+    // ==================================================
+    // V4 ENCRYPTED VERIFICATION
+    // ==================================================
+
+    public boolean verifyEncrypted(
+            String fileId,
+            KeyManager keyManager
+    ) throws IOException, GeneralSecurityException {
+
+        readLock.lock();
+
+        try {
+
+            validateFileId(fileId);
+
+            if (!metadataManager
+                    .getMetadataVersion(fileId).equals("4")) {
+
+                throw new IOException(
+                        "Not a V4 encrypted file");
+            }
+
+            FileManifest manifest =
+                    metadataManager.loadManifest(fileId);
+
+            if (!fileId.equals(
+                    manifest.getFileMetadata().getFileId())) {
+
+                throw new IOException(
+                        "Manifest file ID mismatch");
+            }
+
+            SecretKey key = keyManager.getKey(fileId);
+
+            MessageDigest digest =
+                    MessageDigest.getInstance("SHA-256");
+
+            try (DigestOutputStream output =
+                         new DigestOutputStream(
+                                 OutputStream.nullOutputStream(),
+                                 digest
+                         )) {
+
+                chunkManager.reconstructFileEncrypted(
+                        manifest,
+                        nodeRegistry,
+                        output,
+                        key
+                );
+            }
+
+            String actualHash =
+                    HexFormat.of().formatHex(digest.digest());
+
+            return manifest.getFileMetadata()
+                    .getFileHash()
+                    .equalsIgnoreCase(actualHash);
+
+        } finally {
+
+            readLock.unlock();
+        }
+    }
+
+    // ==================================================
+    // V4 ENCRYPTED DELETION
+    // ==================================================
+
+    public void deleteEncrypted(
+            String fileId,
+            KeyManager keyManager
+    ) throws IOException, GeneralSecurityException {
+
+        writeLock.lock();
+
+        try {
+
+            validateFileId(fileId);
+
+            if (!metadataManager
+                    .getMetadataVersion(fileId).equals("4")) {
+
+                throw new IOException(
+                        "Not a V4 encrypted file");
+            }
+
+            FileManifest manifest =
+                    metadataManager.loadManifest(fileId);
+
+            if (!fileId.equals(
+                    manifest.getFileMetadata().getFileId())) {
+
+                throw new IOException(
+                        "Manifest file ID mismatch");
+            }
+
+            // Delete primary, replica and parity chunks
+            chunkManager.deleteDistributedChunks(
+                    manifest,
+                    nodeRegistry
+            );
+
+            // Delete metadata
+            metadataManager.deleteMetadata(fileId);
+
+            // Delete encryption key
+            keyManager.deleteKey(fileId);
+
+        } finally {
+
+            writeLock.unlock();
+        }
+    }
 }
