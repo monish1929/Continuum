@@ -7,9 +7,10 @@ import continuum.model.ChunkingResult;
 import continuum.model.ChunkVerificationResult;
 import continuum.model.IntegrityReport;
 import continuum.model.StripeMetadata;
-
+import continuum.model.StorageHealthStatus;
+import continuum.model.ShardHealth;
 import continuum.util.HashUtils;
-
+import continuum.model.RepairReport;
 import continuum.node.NodeHealthMonitor;
 import continuum.node.NodeHealthStatus;
 import continuum.node.StorageNode;
@@ -56,7 +57,8 @@ public class StorageEngine {
     private final ChunkManager chunkManager;
     private final MetadataManager metadataManager;
     private final int chunkSize;
-
+    private final RepairHistory repairHistory =
+            new RepairHistory();
     private final NodeRegistry nodeRegistry;
     private final NodeAllocator allocator;
 
@@ -1304,5 +1306,223 @@ public class StorageEngine {
 
             writeLock.unlock();
         }
+    }
+    public StorageHealthStatus inspectFileHealth(
+            String fileId
+    ) throws IOException {
+
+        readLock.lock();
+
+        try {
+
+            validateFileId(fileId);
+
+            if (!metadataManager.getMetadataVersion(fileId)
+                    .equals("4")) {
+
+                throw new IOException(
+                        "Health inspection requires V4 metadata");
+            }
+
+            FileManifest manifest =
+                    metadataManager.loadManifest(fileId);
+
+            if (!fileId.equals(
+                    manifest.getFileMetadata().getFileId())) {
+
+                throw new IOException(
+                        "Manifest file ID mismatch");
+            }
+
+            StorageHealthScanner scanner =
+                    new StorageHealthScanner(nodeRegistry);
+
+            FileHealthAnalyzer analyzer =
+                    new FileHealthAnalyzer();
+
+            List<ShardHealth> results =
+                    scanner.scan(manifest);
+
+            return analyzer.analyze(manifest, results);
+
+        } finally {
+
+            readLock.unlock();
+        }
+    }
+    public int repairFile(String fileId)
+            throws IOException, NoSuchAlgorithmException {
+
+        writeLock.lock();
+
+        try {
+
+            validateFileId(fileId);
+
+            StorageHealthStatus before =
+                    StorageHealthStatus.UNKNOWN;
+
+            StorageHealthStatus after =
+                    StorageHealthStatus.UNKNOWN;
+
+            int repairedCount = -1;
+
+            try {
+
+                if (!metadataManager.getMetadataVersion(fileId)
+                        .equals("4")) {
+
+                    throw new IOException(
+                            "Repair requires V4 metadata");
+                }
+
+                FileManifest manifest =
+                        metadataManager.loadManifest(fileId);
+
+                if (!fileId.equals(
+                        manifest.getFileMetadata().getFileId())) {
+
+                    throw new IOException(
+                            "Manifest file ID mismatch");
+                }
+
+                StorageHealthScanner scanner =
+                        new StorageHealthScanner(nodeRegistry);
+
+                FileHealthAnalyzer analyzer =
+                        new FileHealthAnalyzer();
+
+                // Inspect health before repair
+                before = analyzer.analyze(
+                        manifest,
+                        scanner.scan(manifest)
+                );
+
+                if (before == StorageHealthStatus.HEALTHY) {
+
+                    return 0;
+                }
+
+                if (before == StorageHealthStatus.UNRECOVERABLE) {
+
+                    after = before;
+
+                    throw new IOException(
+                            "File cannot be recovered");
+                }
+
+                if (before == StorageHealthStatus.UNKNOWN) {
+
+                    throw new IOException(
+                            "File health is unknown");
+                }
+
+                // Select appropriate repair strategy
+                if (manifest.getStripes().isEmpty()) {
+
+                    ReplicaRepairService service =
+                            new ReplicaRepairService(nodeRegistry);
+
+                    repairedCount = service.repair(manifest);
+
+                } else {
+
+                    ErasureRepairService service =
+                            new ErasureRepairService(nodeRegistry);
+
+                    repairedCount = service.repair(manifest);
+                }
+
+                // Verify health after repair
+                after = analyzer.analyze(
+                        manifest,
+                        scanner.scan(manifest)
+                );
+
+                if (after != StorageHealthStatus.HEALTHY) {
+
+                    throw new IOException(
+                            "Repair incomplete: " + after);
+                }
+
+                // Record successful repair
+                repairHistory.addReport(
+                        new RepairReport(
+                                fileId,
+                                Instant.now(),
+                                before,
+                                after,
+                                repairedCount,
+                                true,
+                                "Repair completed successfully"
+                        )
+                );
+
+                return repairedCount;
+
+            } catch (IOException |
+                     NoSuchAlgorithmException |
+                     RuntimeException e) {
+
+                // Record failed repair
+                repairHistory.addReport(
+                        new RepairReport(
+                                fileId,
+                                Instant.now(),
+                                before,
+                                after,
+                                repairedCount,
+                                false,
+                                e.toString()
+                        )
+                );
+
+                throw e;
+            }
+
+        } finally {
+
+            writeLock.unlock();
+        }
+    }
+    public boolean isEncryptedFile(String fileId)
+            throws IOException {
+
+        readLock.lock();
+
+        try {
+
+            validateFileId(fileId);
+
+            return metadataManager
+                    .getMetadataVersion(fileId)
+                    .equals("4");
+
+        } finally {
+
+            readLock.unlock();
+        }
+    }
+    public List<RepairReport> getRepairReports() {
+
+        return repairHistory.getReports();
+    }
+
+    public List<RepairReport> getRepairReportsByFile(
+            String fileId) {
+
+        validateFileId(fileId);
+
+        return repairHistory.getReportsByFile(fileId);
+    }
+
+    public long getSuccessfulRepairCount() {
+
+        return repairHistory.getSuccessfulRepairs();
+    }
+
+    public long getFailedRepairCount() {
+
+        return repairHistory.getFailedRepairs();
     }
 }
