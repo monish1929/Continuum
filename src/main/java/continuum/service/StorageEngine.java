@@ -1,5 +1,5 @@
 package continuum.service;
-
+import continuum.model.NodeCapacity;
 import continuum.model.FileMetaData;
 import continuum.model.FileManifest;
 import continuum.model.ChunkMetadata;
@@ -15,7 +15,10 @@ import continuum.node.NodeHealthMonitor;
 import continuum.node.NodeHealthStatus;
 import continuum.node.StorageNode;
 import continuum.node.NodeRegistry;
-
+import continuum.model.ProtectionPolicy;
+import continuum.model.ProtectionPlan;
+import continuum.model.StorageStrategy;
+import continuum.allocation.CapacityAwareAllocator;
 import continuum.allocation.NodeAllocator;
 import continuum.allocation.RoundRobinAllocator;
 
@@ -821,23 +824,36 @@ public class StorageEngine {
     // V4 NORMAL ENCRYPTED UPLOAD
     // ==================================================
 
-    public FileMetaData uploadEncrypted(
+    private FileMetaData uploadProtected(
             Path source,
-            KeyManager keyManager
+            KeyManager keyManager,
+            int replicationFactor,
+            int parityCount
     ) throws IOException, GeneralSecurityException {
 
         return uploadProtected(
                 source,
                 keyManager,
-                1,
-                0
+                replicationFactor,
+                parityCount,
+                null
         );
     }
 
     // ==================================================
     // V4 REPLICATED ENCRYPTED UPLOAD
     // ==================================================
+    public FileMetaData uploadEncrypted(
+            Path source,
+            KeyManager keyManager
+    ) throws IOException, GeneralSecurityException {
 
+        return uploadEncrypted(
+                source,
+                keyManager,
+                1
+        );
+    }
     public FileMetaData uploadEncrypted(
             Path source,
             KeyManager keyManager,
@@ -884,7 +900,8 @@ public class StorageEngine {
             Path source,
             KeyManager keyManager,
             int replicationFactor,
-            int parityCount
+            int parityCount,
+            List<StorageNode> selectedNodes
     ) throws IOException, GeneralSecurityException {
 
         writeLock.lock();
@@ -899,13 +916,21 @@ public class StorageEngine {
                         "Invalid source file: " + source);
             }
 
-            List<StorageNode> nodes =
-                    nodeRegistry.getAllNodes()
-                            .stream()
-                            .filter(node ->
-                                    !ChunkMetadata.LEGACY_NODE_ID
-                                            .equals(node.getNodeId()))
-                            .toList();
+            List<StorageNode> nodes;
+
+            if (selectedNodes != null) {
+
+                nodes = List.copyOf(selectedNodes);
+
+            } else {
+
+                nodes = nodeRegistry.getAllNodes()
+                        .stream()
+                        .filter(node ->
+                                !ChunkMetadata.LEGACY_NODE_ID
+                                        .equals(node.getNodeId()))
+                        .toList();
+            }
 
             if (nodes.isEmpty()) {
 
@@ -1524,5 +1549,371 @@ public class StorageEngine {
     public long getFailedRepairCount() {
 
         return repairHistory.getFailedRepairs();
+    }
+    // V6 - Adaptive upload
+    public FileMetaData uploadAdaptive(
+            Path source,
+            KeyManager keyManager,
+            ProtectionPolicy policy
+    ) throws IOException, GeneralSecurityException {
+
+        writeLock.lock();
+
+        try {
+
+            Objects.requireNonNull(keyManager);
+            Objects.requireNonNull(policy);
+
+            if (!Files.isRegularFile(source)) {
+
+                throw new IOException("Invalid source file");
+            }
+
+            // Step 1: Resolve protection policy
+            ProtectionPolicyResolver resolver =
+                    new ProtectionPolicyResolver();
+
+            ProtectionPlan plan = resolver.resolve(policy);
+
+            // Step 2: Calculate file size
+            long fileSize = Files.size(source);
+
+            if (fileSize == 0) {
+                throw new IOException("Empty file");
+            }
+
+            // Step 3: Calculate encrypted storage requirements
+            int plaintextChunkSize = Math.min(
+                    chunkSize,
+                    (4 * 1024 * 1024) - 28
+            );
+
+            long totalChunks =
+                    1 + (fileSize - 1) / plaintextChunkSize;
+
+            long requiredBytes;
+
+            if (plan.strategy() == StorageStrategy.REPLICATION) {
+
+                requiredBytes = Math.addExact(
+                        fileSize,
+                        Math.multiplyExact(totalChunks, 28L)
+                );
+
+            } else {
+
+                long totalStripes =
+                        (totalChunks + 1) / 2;
+
+                // At most one shard per node per stripe
+                requiredBytes = Math.multiplyExact(
+                        totalStripes,
+                        Math.min(fileSize, plaintextChunkSize) + 28L
+                );
+            }
+
+            // Step 4: Retrieve registered nodes
+            List<StorageNode> availableNodes =
+                    nodeRegistry.getAllNodes()
+                            .stream()
+                            .filter(node ->
+                                    !ChunkMetadata.LEGACY_NODE_ID
+                                            .equals(node.getNodeId()))
+                            .toList();
+
+            // Step 5: Select capacity-aware nodes
+            CapacityAwareAllocator capacityAllocator =
+                    new CapacityAwareAllocator();
+
+            List<StorageNode> selectedNodes =
+                    capacityAllocator.selectNodes(
+                            availableNodes,
+                            plan.requiredNodes(),
+                            requiredBytes
+                    );
+
+            System.out.println("\nADAPTIVE STORAGE PLAN");
+
+            System.out.println("Policy: " + policy);
+
+            System.out.println("Strategy: " +
+                    plan.strategy());
+
+            System.out.println("Required nodes: " +
+                    plan.requiredNodes());
+
+            System.out.println("Required bytes per node: " +
+                    requiredBytes);
+
+            for (StorageNode node : selectedNodes) {
+
+                System.out.println(
+                        "Selected: " + node.getNodeId());
+            }
+
+            // Step 6: Reuse existing encrypted upload
+            return uploadProtected(
+                    source,
+                    keyManager,
+                    plan.replicationFactor(),
+                    plan.parityCount(),
+                    selectedNodes
+            );
+
+        } finally {
+
+            writeLock.unlock();
+        }
+    }
+    // V6 - Safe shard relocation
+    public boolean rebalanceShard(
+            String fileId,
+            int chunkIndex,
+            String sourceNodeId,
+            String destinationNodeId
+    ) throws IOException, NoSuchAlgorithmException {
+
+        writeLock.lock();
+
+        try {
+
+            validateFileId(fileId);
+
+            if (!metadataManager.getMetadataVersion(fileId)
+                    .equals("4")) {
+
+                throw new IOException(
+                        "Rebalancing requires V4 metadata");
+            }
+
+            FileManifest manifest =
+                    metadataManager.loadManifest(fileId);
+
+            if (!fileId.equals(
+                    manifest.getFileMetadata().getFileId())) {
+
+                throw new IOException(
+                        "Manifest file ID mismatch");
+            }
+
+            RebalanceService service =
+                    new RebalanceService(
+                            nodeRegistry,
+                            metadataManager
+                    );
+
+            return service.moveShard(
+                    manifest,
+                    chunkIndex,
+                    sourceNodeId,
+                    destinationNodeId
+            );
+
+        } finally {
+
+            writeLock.unlock();
+        }
+    }
+    // V6 - Automatic storage rebalancing
+    public boolean rebalanceOnce()
+            throws IOException, NoSuchAlgorithmException {
+
+        writeLock.lock();
+
+        try {
+
+            List<NodeCapacity> capacities = new ArrayList<>();
+
+            // Collect capacity information
+            for (StorageNode node : nodeRegistry.getAllNodes()) {
+
+                if (ChunkMetadata.LEGACY_NODE_ID
+                        .equals(node.getNodeId())) {
+                    continue;
+                }
+
+                try {
+
+                    capacities.add(node.getCapacity());
+
+                } catch (IOException e) {
+
+                    System.out.println(
+                            "Skipping unavailable node: " +
+                                    node.getNodeId());
+                }
+            }
+
+            RebalancePlanner planner = new RebalancePlanner();
+
+            var result = planner.plan(capacities);
+
+            if (result.isEmpty()) {
+
+                System.out.println(
+                        "No rebalancing required or possible");
+
+                return false;
+            }
+
+            var plan = result.get();
+
+            String sourceId = plan.sourceNodeId();
+
+            String destinationId = plan.destinationNodeId();
+
+            StorageNode destination =
+                    nodeRegistry.getNode(destinationId);
+
+            System.out.println("Rebalance source: " + sourceId);
+
+            System.out.println(
+                    "Rebalance destination: " + destinationId);
+
+            // Examine stored files
+            for (FileMetaData metadata :
+                    metadataManager.listMetadata()) {
+
+                String fileId = metadata.getFileId();
+
+                if (!"4".equals(
+                        metadataManager.getMetadataVersion(fileId))) {
+                    continue;
+                }
+
+                FileManifest manifest =
+                        metadataManager.loadManifest(fileId);
+
+                List<ChunkMetadata> shards =
+                        new ArrayList<>(manifest.getChunks());
+
+                // Include parity shards
+                for (var stripe : manifest.getStripes()) {
+
+                    shards.addAll(stripe.parityChunks());
+                }
+
+                for (ChunkMetadata shard : shards) {
+
+                    // Source must contain this shard
+                    if (!shard.getAllNodeIds().contains(sourceId)) {
+                        continue;
+                    }
+
+                    // Prevent duplicate copies
+                    if (shard.getAllNodeIds()
+                            .contains(destinationId)) {
+                        continue;
+                    }
+
+                    // Prevent two shards from the same stripe
+                    // being placed on one node
+                    if (!isSafeDestination(
+                            manifest,
+                            shard.getChunkIndex(),
+                            destinationId)) {
+
+                        continue;
+                    }
+
+                    NodeCapacity capacity =
+                            destination.getCapacity();
+
+                    if (!capacity.canStore(shard.getChunkSize())) {
+                        continue;
+                    }
+
+                    // Avoid creating another overloaded node
+                    long remainingBytes =
+                            capacity.availableBytes()
+                                    - shard.getChunkSize();
+
+                    double remainingPercentage =
+                            remainingBytes * 100.0
+                                    / capacity.totalBytes();
+
+                    if (remainingPercentage < 20.0) {
+                        continue;
+                    }
+
+                    // Skip occupied destinations
+                    if (destination.chunkExists(
+                            fileId,
+                            shard.getChunkIndex())) {
+
+                        continue;
+                    }
+
+                    boolean moved = rebalanceShard(
+                            fileId,
+                            shard.getChunkIndex(),
+                            sourceId,
+                            destinationId
+                    );
+
+                    if (moved) {
+
+                        System.out.println(
+                                "Automatically moved shard " +
+                                        shard.getChunkIndex() +
+                                        " from " + sourceId +
+                                        " to " + destinationId);
+
+                        return true;
+                    }
+                }
+            }
+
+            System.out.println("No eligible shard found");
+
+            return false;
+
+        } finally {
+
+            writeLock.unlock();
+        }
+    }
+    private boolean isSafeDestination(
+            FileManifest manifest,
+            int shardIndex,
+            String destinationId) {
+
+        for (var stripe : manifest.getStripes()) {
+
+            boolean belongsToStripe =
+                    stripe.dataChunkIndices().contains(shardIndex)
+                            || stripe.parityChunks().stream()
+                            .anyMatch(p ->
+                                    p.getChunkIndex() == shardIndex);
+
+            if (!belongsToStripe) {
+                continue;
+            }
+
+            // Check data shard locations
+            for (int index : stripe.dataChunkIndices()) {
+
+                ChunkMetadata data =
+                        manifest.getChunks().get(index);
+
+                if (data.getAllNodeIds()
+                        .contains(destinationId)) {
+
+                    return false;
+                }
+            }
+
+            // Check parity shard locations
+            for (ChunkMetadata parity : stripe.parityChunks()) {
+
+                if (parity.getAllNodeIds()
+                        .contains(destinationId)) {
+
+                    return false;
+                }
+            }
+        }
+
+        return true;
     }
 }

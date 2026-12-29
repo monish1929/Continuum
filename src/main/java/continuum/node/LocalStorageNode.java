@@ -9,7 +9,8 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.UUID;
-
+import continuum.model.NodeCapacity;
+import java.nio.file.FileStore;
 public class LocalStorageNode implements StorageNode {
 
     private final String nodeId;
@@ -148,5 +149,20 @@ public class LocalStorageNode implements StorageNode {
                 storageRoot,
                 BasicFileAttributes.class
         ).isDirectory();
+    }
+    @Override
+    public NodeCapacity getCapacity() throws IOException {
+
+        FileStore store = Files.getFileStore(storageRoot);
+
+        long totalBytes = store.getTotalSpace();
+
+        long availableBytes = store.getUsableSpace();
+
+        return new NodeCapacity(
+                nodeId,
+                totalBytes,
+                availableBytes
+        );
     }
 }

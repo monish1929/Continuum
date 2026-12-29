@@ -16,6 +16,7 @@ import java.nio.file.NoSuchFileException;
 import java.io.IOException;
 import java.nio.file.FileAlreadyExistsException;
 import org.springframework.web.bind.annotation.DeleteMapping;
+import continuum.model.NodeCapacity;
 @RestController
 public class NodeController {
 
@@ -33,6 +34,11 @@ public class NodeController {
                 "status", "UP",
                 "nodeId", storageNode.getNodeId()
         );
+    }
+    @GetMapping("/capacity")
+    public NodeCapacity capacity() throws IOException {
+
+        return storageNode.getCapacity();
     }
     @PutMapping(
             value = "/chunks/{fileId}/{index}",
@@ -150,4 +156,5 @@ public class NodeController {
             return ResponseEntity.badRequest().build();
         }
     }
+
 }

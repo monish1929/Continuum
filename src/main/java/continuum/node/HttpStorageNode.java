@@ -10,13 +10,15 @@ import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.NoSuchFileException;
 import java.time.Duration;
 import java.util.UUID;
-
+import continuum.model.NodeCapacity;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.core.JacksonException;
 public class HttpStorageNode implements StorageNode {
 
     private final String nodeId;
     private final URI baseUri;
     private final HttpClient client;
-
+    private static final ObjectMapper mapper = new ObjectMapper();
     public HttpStorageNode(String nodeId, String baseUrl) {
 
         if (nodeId == null || nodeId.isBlank()) {
@@ -239,5 +241,53 @@ public class HttpStorageNode implements StorageNode {
         );
 
         return response.statusCode() == 200;
+    }
+    @Override
+    public NodeCapacity getCapacity() throws IOException {
+
+        HttpRequest request = HttpRequest.newBuilder()
+                .uri(baseUri.resolve("/capacity"))
+                .timeout(Duration.ofSeconds(5))
+                .GET()
+                .build();
+
+        try {
+
+            HttpResponse<String> response = client.send(
+                    request,
+                    HttpResponse.BodyHandlers.ofString()
+            );
+
+            if (response.statusCode() != 200) {
+
+                throw new IOException(
+                        "Capacity request failed for " + nodeId);
+            }
+
+            NodeCapacity capacity = mapper.readValue(
+                    response.body(),
+                    NodeCapacity.class
+            );
+
+            if (capacity == null ||
+                    !nodeId.equals(capacity.nodeId())) {
+
+                throw new IOException("Node ID mismatch");
+            }
+
+            return capacity;
+
+        } catch (InterruptedException e) {
+
+            Thread.currentThread().interrupt();
+
+            throw new IOException(
+                    "Capacity request interrupted", e);
+
+        } catch (JacksonException e) {
+
+            throw new IOException(
+                    "Invalid capacity response", e);
+        }
     }
 }

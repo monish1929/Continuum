@@ -2,7 +2,7 @@ package continuum.node;
 
 import java.io.IOException;
 import java.io.InputStream;
-
+import continuum.model.NodeCapacity;
 public interface StorageNode {
 
     String getNodeId();
@@ -34,4 +34,9 @@ public interface StorageNode {
             int chunkIndex
     ) throws IOException;
     boolean isReachable() throws IOException;
+    default NodeCapacity getCapacity() throws IOException {
+
+        throw new IOException(
+                "Capacity monitoring is not supported");
+    }
 }
