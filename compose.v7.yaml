@@ -1,0 +1,141 @@
+name: continuum-v7
+
+x-storage-node: &storage-node
+  image: continuum-node:7.0.0
+  build:
+    context: .
+    dockerfile: Dockerfile.v7
+    target: storage-node
+  restart: unless-stopped
+
+services:
+
+  postgres:
+    image: postgres:17
+
+    environment:
+      POSTGRES_DB: continuum_db
+      POSTGRES_USER: continuum_user
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Missing password}
+
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U continuum_user -d continuum_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+    restart: unless-stopped
+
+  node-1:
+    <<: *storage-node
+
+    environment:
+      SERVER_ADDRESS: 0.0.0.0
+      SERVER_PORT: 8081
+      CONTINUUM_NODE_ID: node-1
+      CONTINUUM_NODE_STORAGEROOT: /data
+
+    volumes:
+      - node1-data:/data
+
+  node-2:
+    <<: *storage-node
+
+    environment:
+      SERVER_ADDRESS: 0.0.0.0
+      SERVER_PORT: 8081
+      CONTINUUM_NODE_ID: node-2
+      CONTINUUM_NODE_STORAGEROOT: /data
+
+    volumes:
+      - node2-data:/data
+
+  node-3:
+    <<: *storage-node
+
+    environment:
+      SERVER_ADDRESS: 0.0.0.0
+      SERVER_PORT: 8081
+      CONTINUUM_NODE_ID: node-3
+      CONTINUUM_NODE_STORAGEROOT: /data
+
+    volumes:
+      - node3-data:/data
+
+  node-4:
+    <<: *storage-node
+
+    environment:
+      SERVER_ADDRESS: 0.0.0.0
+      SERVER_PORT: 8081
+      CONTINUUM_NODE_ID: node-4
+      CONTINUUM_NODE_STORAGEROOT: /data
+
+    volumes:
+      - node4-data:/data
+
+  coordinator:
+    image: continuum-coordinator:7.0.0
+
+    build:
+      context: .
+      dockerfile: Dockerfile.v7
+      target: coordinator
+
+    ports:
+      - "127.0.0.1:8080:8080"
+
+    environment:
+      SERVER_ADDRESS: 0.0.0.0
+      SERVER_PORT: 8080
+
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/continuum_db
+
+      CONTINUUM_DB_USERNAME: continuum_user
+      CONTINUUM_DB_PASSWORD: ${POSTGRES_PASSWORD:?Missing password}
+
+      CONTINUUM_JWT_SECRET: ${CONTINUUM_JWT_SECRET:?Missing JWT secret}
+
+      CONTINUUM_KEYSTORE_PASSWORD: ${CONTINUUM_KEYSTORE_PASSWORD:?Missing keystore password}
+
+      CONTINUUM_KEYSTORE_PATH: /keys/continuum.p12
+
+      CONTINUUM_STORAGE_ROOT: /storage
+
+      CONTINUUM_NODES_URLS: http://node-1:8081,http://node-2:8081,http://node-3:8081,http://node-4:8081
+
+      CONTINUUM_HEALING_ENABLED: "true"
+      CONTINUUM_HEALING_INTERVAL: 30
+
+      CONTINUUM_REBALANCE_ENABLED: "true"
+      CONTINUUM_REBALANCE_INTERVAL: 60
+
+    volumes:
+      - coordinator-storage:/storage
+      - coordinator-keys:/keys
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+      node-1:
+        condition: service_started
+      node-2:
+        condition: service_started
+      node-3:
+        condition: service_started
+      node-4:
+        condition: service_started
+
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  node1-data:
+  node2-data:
+  node3-data:
+  node4-data:
+  coordinator-storage:
+  coordinator-keys:

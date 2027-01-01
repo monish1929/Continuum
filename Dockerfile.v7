@@ -1,0 +1,40 @@
+# Stage 1 - Compile application
+FROM maven:3.9-eclipse-temurin-21 AS builder
+
+WORKDIR /build
+
+COPY pom.xml .
+
+COPY src/main ./src/main
+
+# Build storage node
+RUN mvn -B clean package -Dmaven.test.skip=true \
+    && cp target/continuum-*.jar /node.jar
+
+# Build coordinator
+RUN mvn -B clean package -Pcoordinator -Dmaven.test.skip=true \
+    && cp target/continuum-*.jar /coordinator.jar
+
+
+# Stage 2 - Storage node image
+FROM eclipse-temurin:21-jre AS storage-node
+
+WORKDIR /app
+
+COPY --from=builder /node.jar app.jar
+
+EXPOSE 8081
+
+ENTRYPOINT ["java", "-jar", "app.jar"]
+
+
+# Stage 3 - Coordinator image
+FROM eclipse-temurin:21-jre AS coordinator
+
+WORKDIR /app
+
+COPY --from=builder /coordinator.jar app.jar
+
+EXPOSE 8080
+
+ENTRYPOINT ["java", "-jar", "app.jar"]

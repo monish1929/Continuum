@@ -16,34 +16,101 @@
 
     <groupId>continuum</groupId>
     <artifactId>continuum</artifactId>
-    <version>3.0.0-SNAPSHOT</version>
+    <version>7.0.0-SNAPSHOT</version>
 
     <packaging>jar</packaging>
 
     <properties>
         <java.version>21</java.version>
+        <app.mainClass>continuum.node.server.StorageNodeApplication</app.mainClass>
     </properties>
 
     <dependencies>
 
+        <!-- REST APIs -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-webmvc</artifactId>
         </dependency>
 
+        <!-- JUnit and testing support -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-data-jpa</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>org.postgresql</groupId>
+            <artifactId>postgresql</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+        <!-- Password hashing -->
+        <dependency>
+            <groupId>org.springframework.security</groupId>
+            <artifactId>spring-security-crypto</artifactId>
+        </dependency>
+
+        <!-- Input validation -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-validation</artifactId>
+        </dependency>
+        <!-- Spring Security configuration -->
+        <dependency>
+            <groupId>org.springframework.security</groupId>
+            <artifactId>spring-security-config</artifactId>
+        </dependency>
+
+        <!-- HTTP security filters -->
+        <dependency>
+            <groupId>org.springframework.security</groupId>
+            <artifactId>spring-security-web</artifactId>
+        </dependency>
+
+        <!-- Bearer token authentication -->
+        <dependency>
+            <groupId>org.springframework.security</groupId>
+            <artifactId>spring-security-oauth2-resource-server</artifactId>
+        </dependency>
+
+        <!-- JWT generation and verification -->
+        <dependency>
+            <groupId>org.springframework.security</groupId>
+            <artifactId>spring-security-oauth2-jose</artifactId>
+        </dependency>
     </dependencies>
+
+    <profiles>
+
+        <profile>
+            <id>coordinator</id>
+
+            <properties>
+                <app.mainClass>continuum.coordinator.CoordinatorApplication</app.mainClass>
+            </properties>
+
+        </profile>
+
+    </profiles>
 
     <build>
         <plugins>
+
             <plugin>
                 <groupId>org.springframework.boot</groupId>
                 <artifactId>spring-boot-maven-plugin</artifactId>
+
                 <configuration>
-                    <mainClass>
-                        continuum.node.server.StorageNodeApplication
-                    </mainClass>
+                    <mainClass>${app.mainClass}</mainClass>
                 </configuration>
+
             </plugin>
+
         </plugins>
     </build>
 

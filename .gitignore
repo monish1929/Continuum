@@ -20,3 +20,8 @@ keys/
 *.jks
 .env
 # Environment secrets
+.env
+.env.*
+*.p12
+*.pfx
+*.jks

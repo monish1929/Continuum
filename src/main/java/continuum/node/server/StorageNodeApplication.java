@@ -12,7 +12,10 @@ import java.io.IOException;
 import java.nio.file.Path;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestMethod;
-@SpringBootApplication
+import org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration;
+@SpringBootApplication(
+        exclude = DataSourceAutoConfiguration.class
+)
 public class StorageNodeApplication {
 
     public static void main(String[] args) {
